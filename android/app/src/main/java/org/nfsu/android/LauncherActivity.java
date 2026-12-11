@@ -1013,7 +1013,7 @@ public final class LauncherActivity extends Activity {
             }
             return;
         }
-        // A selector changes with left/right only after A (as in Mewgatitos): otherwise left goes back to the sections.
+        // A selector changes with left/right only after A: otherwise left goes back to the sections.
         if (Estilo.editando == f) {
             if (d == View.FOCUS_LEFT || d == View.FOCUS_RIGHT) { Estilo.pasar(f, d == View.FOCUS_RIGHT ? 1 : -1); return; }
             Estilo.terminarEdicion();
