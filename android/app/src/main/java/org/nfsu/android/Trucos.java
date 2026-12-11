@@ -58,7 +58,7 @@ final class Trucos {
         // (the single tracks and cars stay inside the two «every» entries).
         final String[] nombres = {
             Estilo.t(a, "⭐ Desbloquear todas las pistas", "⭐ Unlock every track"),
-            Estilo.t(a, "⭐ Todas las mejoras y coches (≈ 35 s)", "⭐ Every upgrade and car (≈ 35 s)"),
+            Estilo.t(a, "⭐ Todas las mejoras y coches (≈ 40 s)", "⭐ Every upgrade and car (≈ 40 s)"),
             Estilo.t(a, CODIGOS[4][0], CODIGOS[4][1]),
             Estilo.t(a, CODIGOS[5][0], CODIGOS[5][1]),
             Estilo.t(a, CODIGOS[6][0], CODIGOS[6][1]),
