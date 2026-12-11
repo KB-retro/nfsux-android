@@ -165,13 +165,30 @@ public final class GameActivity extends SDLActivity {
         android.widget.SeekBar sizeSlider = new android.widget.SeekBar(this);
         sizeSlider.setMax(Math.round((TouchLayout.MAX_SIZE - TouchLayout.MIN_SIZE)*100));
         toolbar.addView(sizeSlider);
+        final String[] buttonNames = {
+            Estilo.t(this, "Pausa", "Pause"), Estilo.t(this, "Acelerar", "Gas"), Estilo.t(this, "Frenar", "Brake"),
+            Estilo.t(this, "Freno de mano", "Handbrake"), Estilo.t(this, "Subir marcha", "Shift up"),
+            Estilo.t(this, "Bajar marcha", "Shift down"), "Nitro", Estilo.t(this, "Izquierda", "Left"),
+            Estilo.t(this, "Derecha", "Right"), Estilo.t(this, "Cámara", "Camera"),
+            Estilo.t(this, "Recolocar coche", "Reset car"),
+        };
+        android.widget.TextView opacityLabel = new android.widget.TextView(this);
+        opacityLabel.setTextColor(android.graphics.Color.WHITE);
+        toolbar.addView(opacityLabel);
+        android.widget.SeekBar opacitySlider = new android.widget.SeekBar(this);
+        opacitySlider.setMax(80);                    // 20 % .. 100 %: never invisible
+        toolbar.addView(opacitySlider);
         Runnable updateSize = new Runnable() {
             @Override public void run() {
                 int selected = raceControls.getSelectedButton();
                 sizeSlider.setEnabled(selected >= 0);
                 sizeSlider.setProgress(Math.round((raceControls.getSelectedSize() - TouchLayout.MIN_SIZE)*100));
                 sizeLabel.setText(selected < 0 ? getString(R.string.editor_select_button)
-                        : TouchLayout.IDS[selected] + " • " + Math.round(raceControls.getSelectedSize()*100) + "%");
+                        : buttonNames[selected] + " • " + Math.round(raceControls.getSelectedSize()*100) + "%");
+                int opacity = Math.round(raceControls.getButtonOpacity()*100);
+                opacitySlider.setProgress(Math.max(0, opacity - 20));
+                opacityLabel.setText(Estilo.t(GameActivity.this, "Opacidad de los botones • ", "Button opacity • ")
+                        + opacity + "%");
             }
         };
         raceControls.setSelectionChanged(updateSize);
@@ -179,6 +196,16 @@ public final class GameActivity extends SDLActivity {
             @Override public void onProgressChanged(android.widget.SeekBar slider, int progress, boolean fromUser) {
                 if (fromUser) {
                     raceControls.resizeSelected(TouchLayout.MIN_SIZE + progress/100f);
+                    updateSize.run();
+                }
+            }
+            @Override public void onStartTrackingTouch(android.widget.SeekBar slider) { }
+            @Override public void onStopTrackingTouch(android.widget.SeekBar slider) { }
+        });
+        opacitySlider.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(android.widget.SeekBar slider, int progress, boolean fromUser) {
+                if (fromUser) {
+                    raceControls.setButtonOpacity((progress + 20)/100f);
                     updateSize.run();
                 }
             }
@@ -576,6 +603,7 @@ public final class GameActivity extends SDLActivity {
     /** Types the game's own cheat code for player one (recomp_manual.c, android_input.c). */
     static native int nativeCheat(String sequence, int delayMs);
     static native int nativeCheatPlace();
+    static native int nativeCheatState();
     /** Presses Start for the player during a race (the game's pause menu); 1 if it did. */
     static native int nativePauseRace();
     /** Master volume 0..100, applied at once. */

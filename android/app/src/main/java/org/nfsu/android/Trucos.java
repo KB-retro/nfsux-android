@@ -165,12 +165,27 @@ final class Trucos {
         }
         Toast.makeText(a, Estilo.t(a, "🎲 Metiendo el truco… no toques el mando durante " + s + " s.",
                 "🎲 Entering the cheat… hands off the controller for " + s + " s."), Toast.LENGTH_LONG).show();
-        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+        // Ask the injector how it went: finished, or cancelled with B.
+        final android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
+        final long limite = android.os.SystemClock.uptimeMillis() + s * 1000L + 5000;
+        h.postDelayed(new Runnable() {
             @Override public void run() {
                 if (a.isFinishing()) return;
-                Toast.makeText(a, Estilo.t(a, "✅ Truco terminado, ya puedes usar el mando.",
-                        "✅ Cheat done, the controller is yours again."), Toast.LENGTH_SHORT).show();
+                int estado;
+                try {
+                    estado = GameActivity.nativeCheatState();
+                } catch (UnsatisfiedLinkError e) {
+                    estado = 2;
+                }
+                if (estado == 1 && android.os.SystemClock.uptimeMillis() < limite) {
+                    h.postDelayed(this, 300);
+                    return;
+                }
+                Toast.makeText(a, estado == 3
+                        ? Estilo.t(a, "✖ Truco cancelado.", "✖ Cheat cancelled.")
+                        : Estilo.t(a, "✅ Truco terminado, ya puedes usar el mando.",
+                                "✅ Cheat done, the controller is yours again."), Toast.LENGTH_SHORT).show();
             }
-        }, s * 1000L);
+        }, 1000);
     }
 }

@@ -71,6 +71,12 @@ final class RaceControlsView extends View {
         invalidate();
     }
     TouchLayout getLayout() { return layout.copy(); }
+    float getButtonOpacity() { return layout.getOpacity(); }
+    void setButtonOpacity(float opacity) {
+        if (!editing) return;
+        layout.setOpacity(opacity);
+        invalidate();
+    }
     void beginEditing() {
         cancelInput();
         selectedButton = -1;
@@ -234,6 +240,7 @@ final class RaceControlsView extends View {
         float bottom = h - edge;
         panel(0, edge, edge, 108*s, 38*s);
         panel(9, w - edge - 64*s, edge, 64*s, 50*s);
+        panel(10, edge + 118*s, edge, 64*s, 50*s);
         panel(7, edge, bottom - 78*s, 86*s, 78*s);
         panel(8, edge + 98*s, bottom - 78*s, 86*s, 78*s);
         panel(5, edge, bottom - 174*s, 86*s, 88*s);
@@ -271,7 +278,7 @@ final class RaceControlsView extends View {
         for (int i = 0; i < bounds.length; i++) {
             if (!buttonAvailable(i)) continue;
             boolean down = (held & (1 << i)) != 0 || (editing && selectedButton == i);
-            artwork.draw(canvas, i, bounds[i], down);
+            artwork.draw(canvas, i, bounds[i], down, layout.getOpacity());
         }
     }
 

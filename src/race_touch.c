@@ -5,11 +5,11 @@
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t held, pending;
 #define CONDITIONAL_BUTTONS (RACE_SHIFT_UP | RACE_SHIFT_DOWN | RACE_NITRO)
-static atomic_uint button_mask = 1023u & ~CONDITIONAL_BUTTONS;
+static atomic_uint button_mask = 2047u & ~CONDITIONAL_BUTTONS;
 
 void race_touch_configure_features(int shifting, int nitro)
 {
-    uint32_t mask = 1023u & ~CONDITIONAL_BUTTONS;
+    uint32_t mask = 2047u & ~CONDITIONAL_BUTTONS;
     if (shifting) mask |= RACE_SHIFT_UP | RACE_SHIFT_DOWN;
     if (nitro) mask |= RACE_NITRO;
     pthread_mutex_lock(&lock);

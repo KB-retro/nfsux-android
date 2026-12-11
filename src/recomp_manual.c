@@ -1234,6 +1234,12 @@ static int cheat_on_main_menu(void)
     return main_menu;
 }
 
+JNIEXPORT jint JNICALL Java_org_nfsu_android_GameActivity_nativeCheatState(JNIEnv *env, jclass cls)
+{
+    (void)env; (void)cls;
+    return android_input_cheat_state();
+}
+
 /* Where cheats can be typed: 0 main menu, -1 race or loading, -2 another menu. */
 JNIEXPORT jint JNICALL Java_org_nfsu_android_GameActivity_nativeCheatPlace(JNIEnv *env, jclass cls)
 {

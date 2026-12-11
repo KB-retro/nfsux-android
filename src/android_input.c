@@ -27,6 +27,7 @@ static void touch_state_locked(uint32_t mask)
     for (int i = 0; i < SDL_CONTROLLER_BUTTON_MAX; i++) {
         int down = (i == SDL_CONTROLLER_BUTTON_START && (mask & RACE_MENU)) ||
             (i == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER && (mask & RACE_CAMERA)) ||
+            (i == SDL_CONTROLLER_BUTTON_BACK && (mask & RACE_RESET)) ||
             (i == SDL_CONTROLLER_BUTTON_A && (mask & RACE_HANDBRAKE)) ||
             (i == SDL_CONTROLLER_BUTTON_B && (mask & RACE_NITRO)) ||
             (i == SDL_CONTROLLER_BUTTON_X && (mask & RACE_SHIFT_UP)) ||
@@ -150,6 +151,9 @@ static SDL_GameController *controller_locked(DWORD port)
 static struct { uint16_t digital; int8_t analog; } cheat_steps[CHEAT_MAX];
 static int cheat_count;
 static Uint32 cheat_start;
+static volatile int cheat_result;   /* 0 none, 1 typing, 2 done, 3 cancelled */
+
+int android_input_cheat_state(void) { return cheat_result; }
 
 int android_input_cheat(const char *sequence, int delay_ms)
 {
@@ -187,6 +191,7 @@ int android_input_cheat(const char *sequence, int delay_ms)
         count++;
     }
     cheat_count = count;
+    cheat_result = count ? 1 : 0;
     cheat_start = SDL_GetTicks() + (Uint32)(delay_ms > 0 ? delay_ms : 0);
     SDL_UnlockJoysticks();
     NFS_LOG_INFO("input", "[TYPED] %d buttons: %s\n", count, sequence);
@@ -198,6 +203,7 @@ static void apply_cheat(XBOX_GAMEPAD *gamepad)
     if (!cheat_count) return;
     if (gamepad->bAnalogButtons[XBOX_BUTTON_B]) {          /* the player's B cancels the sequence */
         cheat_count = 0;
+        cheat_result = 3;
         return;
     }
     Sint32 t = (Sint32)(SDL_GetTicks() - cheat_start);
@@ -206,6 +212,7 @@ static void apply_cheat(XBOX_GAMEPAD *gamepad)
     int step = t / CHEAT_STEP_MS;
     if (step >= cheat_count) {
         cheat_count = 0;
+        cheat_result = 2;
         return;
     }
     if (t % CHEAT_STEP_MS >= CHEAT_DOWN_MS) return;     /* released between presses */
