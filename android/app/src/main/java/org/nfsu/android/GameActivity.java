@@ -595,6 +595,7 @@ public final class GameActivity extends SDLActivity {
     static native void nativeSetTouchWithController(boolean on);
     /** Types the game's own cheat code for player one (recomp_manual.c, android_input.c). */
     static native int nativeCheat(String sequence, int delayMs);
+    static native int nativeCheatPlace();
     /** Presses Start for the player during a race (the game's pause menu); 1 if it did. */
     static native int nativePauseRace();
     /** Master volume 0..100, applied at once. */

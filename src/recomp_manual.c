@@ -1085,12 +1085,43 @@ static void options_save(void)
 #include <jni.h>
 #include "android_input.h"
 /* Quick menu's Cheats: the game types the code as if player one pressed it. */
+#include "feng_touch_internal.h"
+/* Cheat codes are read by the main menu only. Screen +0C holds the FNG name
+ * of the active controller (e.g. "MU_MainMenu.fng"); the garage reached from
+ * it is MU_MainMenuCarCustomize.fng and does not count. */
+static int cheat_on_main_menu(void)
+{
+    uint32_t screen = touch_active_screen();
+    if (!touch_guest_range(screen, 0x10)) return 0;
+    uint32_t name = MEM32(screen + 0xC);
+    char text[48];
+    unsigned n = 0;
+    for (; n + 1 < sizeof text && touch_guest_range(name + n, 1); n++) {
+        char c = (char)MEM8(name + n);
+        if (!c) break;
+        text[n] = c;
+    }
+    text[n] = 0;
+    int main_menu = strstr(text, "MainMenu") && !strstr(text, "Car");
+    NFS_LOG_INFO("system", "[cheat] screen %08X '%s' main menu %d\n", MEM32(screen), text, main_menu);
+    return main_menu;
+}
+
+/* Where cheats can be typed: 0 main menu, -1 race or loading, -2 another menu. */
+JNIEXPORT jint JNICALL Java_org_nfsu_android_GameActivity_nativeCheatPlace(JNIEnv *env, jclass cls)
+{
+    (void)env; (void)cls;
+    if (MEM32(NFSU1_GAMEFLOW_STATE) != 3) return -1;
+    return cheat_on_main_menu() ? 0 : -2;
+}
+
 JNIEXPORT jint JNICALL Java_org_nfsu_android_GameActivity_nativeCheat(JNIEnv *env, jclass cls,
                                                                      jstring sequence, jint delay_ms)
 {
     (void)cls;
     if (!sequence) return 0;
     if (MEM32(NFSU1_GAMEFLOW_STATE) != 3) return -1;      /* racing or loading: the menus read no codes */
+    if (!cheat_on_main_menu()) return -2;                 /* another front-end screen */
     const char *text = (*env)->GetStringUTFChars(env, sequence, NULL);
     if (!text) return 0;
     int count = android_input_cheat(text, delay_ms);

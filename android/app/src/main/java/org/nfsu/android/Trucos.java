@@ -53,43 +53,124 @@ final class Trucos {
     }
 
 
+    private static final int ESPERA_MS = 900;   // before the first button
+    private static final float PASO_S = 0.21f;  // one button or pause (CHEAT_STEP_MS)
+
+    /** Seconds the injection takes: the first wait plus one step per button or pause. */
+    private static int segundos(String code) {
+        return Math.max(1, Math.round(ESPERA_MS / 1000f + code.split(",").length * PASO_S));
+    }
+
+    /** 0 main menu, -1 race or loading, -2 another menu; 0 if the library is older. */
+    private static int lugar() {
+        try {
+            return GameActivity.nativeCheatPlace();
+        } catch (UnsatisfiedLinkError e) {
+            return 0;
+        }
+    }
+
+    private static void avisoMenuPrincipal(GameActivity a, int lugar) {
+        String donde = lugar == -1
+                ? Estilo.t(a, "Ahora estás en carrera o cargando.", "You are racing or loading now.")
+                : Estilo.t(a, "Ahora estás en otra pantalla del menú.", "You are on another menu screen now.");
+        new AlertDialog.Builder(a)
+                .setTitle(Estilo.t(a, "🎲 Trucos solo en el menú principal", "🎲 Cheats only on the main menu"))
+                .setMessage(donde + "\n\n" + Estilo.t(a,
+                        "Para usar los trucos, vuelve al menú principal del juego (la pantalla con «Ir al Underground», "
+                                + "«Carrera rápida», «Opciones»…) y actívalos desde allí con el menú rápido.",
+                        "To use cheats, go back to the game's main menu (the screen with Go Underground, "
+                                + "Quick Race, Options…) and turn them on from there with the quick menu."))
+                .setPositiveButton(Estilo.t(a, "Entendido", "OK"), null)
+                .show();
+    }
+
     static void mostrar(final GameActivity a, final Runnable cerrarMenu) {
+        int donde = lugar();
+        if (donde < 0) {
+            avisoMenuPrincipal(a, donde);
+            return;
+        }
         // Shown: every track, every upgrade and car, and the four single upgrades
         // (the single tracks and cars stay inside the two «every» entries).
+        final String[] codigos = {
+            varios(0, 4), varios(5, CODIGOS.length),
+            CODIGOS[4][2], CODIGOS[5][2], CODIGOS[6][2], CODIGOS[7][2],
+        };
         final String[] nombres = {
             Estilo.t(a, "⭐ Desbloquear todas las pistas", "⭐ Unlock every track"),
-            Estilo.t(a, "⭐ Todas las mejoras y coches (≈ 40 s)", "⭐ Every upgrade and car (≈ 40 s)"),
+            Estilo.t(a, "⭐ Todas las mejoras y coches", "⭐ Every upgrade and car"),
             Estilo.t(a, CODIGOS[4][0], CODIGOS[4][1]),
             Estilo.t(a, CODIGOS[5][0], CODIGOS[5][1]),
             Estilo.t(a, CODIGOS[6][0], CODIGOS[6][1]),
             Estilo.t(a, CODIGOS[7][0], CODIGOS[7][1]),
         };
+        for (int i = 0; i < nombres.length; i++)
+            nombres[i] += "  ·  ⏱ " + segundos(codigos[i]) + " s";
         new AlertDialog.Builder(a)
-                .setTitle(Estilo.t(a, "🎲 Trucos (úsalos en el menú principal)", "🎲 Cheats (use them on the main menu)"))
+                .setTitle(Estilo.t(a, "🎲 Trucos (no toques el mando mientras se meten)",
+                        "🎲 Cheats (hands off the controller while they run)"))
                 .setItems(nombres, new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface d, int which) {
-                        String code = which == 0 ? varios(0, 4) : which == 1 ? varios(5, CODIGOS.length) : CODIGOS[which + 2][2];
-                        cerrarMenu.run();
-                        int n = 0;
-                        try {
-                            n = GameActivity.nativeCheat(code, 900);
-                        } catch (UnsatisfiedLinkError e) {
-                            android.util.Log.w("NFSU", "cheats: " + e);
-                        }
-                        if (n < 0) {
-                            Toast.makeText(a, Estilo.t(a, "Los trucos solo se pueden meter en el menú principal, no en carrera.",
-                                    "Cheats can only be entered on the main menu, not in a race."), Toast.LENGTH_LONG).show();
-                            return;
-                        }
-                        Toast.makeText(a, n > 0
-                                ? Estilo.t(a, "Introduciendo el truco… unos " + Math.max(1, Math.round(n * 0.21f)) + " s sin controles (Ⓑ lo cancela).",
-                                        "Entering the cheat… controls paused for about " + Math.max(1, Math.round(n * 0.21f))
-                                        + " s (Ⓑ cancels).")
-                                : Estilo.t(a, "No se pudo introducir el truco.", "Could not enter the cheat."),
-                                Toast.LENGTH_LONG).show();
+                        confirmar(a, cerrarMenu, nombres[which], codigos[which]);
                     }
                 })
                 .setNegativeButton(Estilo.t(a, "Cancelar", "Cancel"), null)
                 .show();
+    }
+
+    private static void confirmar(final GameActivity a, final Runnable cerrarMenu, String nombre, final String code) {
+        final int s = segundos(code);
+        new AlertDialog.Builder(a)
+                .setTitle(nombre)
+                .setMessage(Estilo.t(a,
+                        "⚠ Durante unos " + s + " s el truco pulsa los botones por ti.\n\n"
+                                + "No toques el mando ni la pantalla hasta que acabe: cualquier pulsación puede "
+                                + "estropear el código o moverte de menú y el truco no se activará.\n\n"
+                                + "Ⓑ lo cancela. Te avisaremos al terminar.",
+                        "⚠ For about " + s + " s the cheat presses the buttons for you.\n\n"
+                                + "Do not touch the controller or the screen until it ends: any press can "
+                                + "break the code or change the menu and the cheat will not turn on.\n\n"
+                                + "Ⓑ cancels it. You will be told when it is done."))
+                .setPositiveButton(Estilo.t(a, "Empezar", "Start"), new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        introducir(a, cerrarMenu, code, s);
+                    }
+                })
+                .setNegativeButton(Estilo.t(a, "Cancelar", "Cancel"), null)
+                .show();
+    }
+
+    private static void introducir(final GameActivity a, Runnable cerrarMenu, String code, int s) {
+        int donde = lugar();
+        if (donde < 0) {
+            avisoMenuPrincipal(a, donde);
+            return;
+        }
+        cerrarMenu.run();
+        int n = 0;
+        try {
+            n = GameActivity.nativeCheat(code, ESPERA_MS);
+        } catch (UnsatisfiedLinkError e) {
+            android.util.Log.w("NFSU", "cheats: " + e);
+        }
+        if (n < 0) {
+            avisoMenuPrincipal(a, n);
+            return;
+        }
+        if (n == 0) {
+            Toast.makeText(a, Estilo.t(a, "No se pudo introducir el truco.", "Could not enter the cheat."),
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        Toast.makeText(a, Estilo.t(a, "🎲 Metiendo el truco… no toques el mando durante " + s + " s.",
+                "🎲 Entering the cheat… hands off the controller for " + s + " s."), Toast.LENGTH_LONG).show();
+        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+            @Override public void run() {
+                if (a.isFinishing()) return;
+                Toast.makeText(a, Estilo.t(a, "✅ Truco terminado, ya puedes usar el mando.",
+                        "✅ Cheat done, the controller is yours again."), Toast.LENGTH_SHORT).show();
+            }
+        }, s * 1000L);
     }
 }
