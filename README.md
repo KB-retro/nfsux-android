@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/branding/nfsux-logo.png" alt="NFSU-X Carrerillas" width="520">
+<img src="assets/branding/nfsux-logo.png" alt="Underground" width="520">
 
 ### Recompilación estática de Xbox para Android
 
@@ -10,7 +10,7 @@ sin emulador.
 
 </div>
 
-> **NFSU-X Carrerillas** es un proyecto de fans sin relación con Electronic Arts.
+> **Underground** es un proyecto de fans sin relación con Electronic Arts.
 > *Need for Speed* y *Need for Speed: Underground* son marcas de Electronic Arts.
 > El repositorio no incluye datos ni ejecutables del juego: necesitas tu propia
 > copia original de Xbox (NTSC-U).
@@ -54,7 +54,7 @@ Detalles técnicos (en inglés) en [android/README.md](android/README.md).
   [antoxa2584x](https://github.com/antoxa2584x) —
   [nfsu1-sw](https://github.com/antoxa2584x/nfsu1-sw).
 - Toolkit de recompilación: [xboxrecomp](xboxrecomp/).
-- NFSU-X Carrerillas: [KB-retro](https://github.com/KB-retro).
+- Underground: [KB-retro](https://github.com/KB-retro).
 
 ## Instalación
 
@@ -65,7 +65,7 @@ Detalles técnicos (en inglés) en [android/README.md](android/README.md).
    Xbox **NTSC-U (USA)**: debe contener `default.xbe`, `CARS`, `FRONTEND`,
    `GLOBAL`, `LANGUAGES`, `MOVIES`, `SOUND` y `TRACKS`. Puede estar en la
    memoria interna, una tarjeta SD o un USB. No se admite la ISO sin extraer.
-4. Abre **NFSU-X**, pulsa **Seleccionar carpeta**, elige esa
+4. Abre **Underground**, pulsa **Seleccionar carpeta**, elige esa
    carpeta y concede el acceso de lectura.
 5. Pulsa **Jugar**. En **Ajustes** puedes cambiar gráficos, sonido, idioma,
    el contador de FPS y hacer copias de seguridad de tus partidas.
@@ -81,7 +81,7 @@ impórtalas.
 
 ## Licencia
 
-Copyright (C) 2026 cherepavel. Modificaciones de NFSU-X Carrerillas (C) 2026
+Copyright (C) 2026 cherepavel. Modificaciones de Underground (C) 2026
 KB-retro.
 
 El código de este proyecto se distribuye bajo la **Licencia Pública General de

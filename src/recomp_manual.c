@@ -830,7 +830,7 @@ void sub_000192C0(void)
 #define FE_PAD_RIGHT    0xB5971BF1u
 #define ROW_HANDLER_VA  0x000C0C83u     /* + row index: int3 padding */
 #define ROW_FIRST       3               /* rows 1-2 are the game's */
-/* NFSU-X keeps the game's own option screens as retail: the port's rows on
+/* Underground keeps the game's own option screens as retail: the port's rows on
  * Options -> Camera / Controller / Pause Controller live in the Android quick
  * menu and the launcher instead. 1 brings the in-game rows back. */
 #define NFSU1_PORT_MENU_ROWS 0

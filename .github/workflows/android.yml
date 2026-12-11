@@ -96,10 +96,10 @@ jobs:
       - name: Name the APK
         run: |
           mkdir -p "$RUNNER_TEMP/apk"
-          cp android/app/build/outputs/apk/debug/app-debug.apk "$RUNNER_TEMP/apk/NFSU-X.apk"
+          cp android/app/build/outputs/apk/debug/app-debug.apk "$RUNNER_TEMP/apk/Underground.apk"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: NFSU-X-${{ github.sha }}
-          path: ${{ runner.temp }}/apk/NFSU-X.apk
+          name: Underground-${{ github.sha }}
+          path: ${{ runner.temp }}/apk/Underground.apk
           retention-days: 1

@@ -268,6 +268,14 @@ public final class GameActivity extends SDLActivity {
         super.onBackPressed();
     }
 
+    /** The quick menu's "Launcher": end this game process and show the launcher. */
+    void openLauncher() {
+        android.content.Intent launcher = new android.content.Intent(this, LauncherActivity.class)
+            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK);
+        startActivity(launcher);
+        android.os.Process.killProcess(android.os.Process.myPid());
+    }
+
     /** New settings need a new native game: the launcher starts it again in a fresh :game process. */
     void restartGame() {
         android.content.Intent launcher = new android.content.Intent(this, LauncherActivity.class)
@@ -331,6 +339,7 @@ public final class GameActivity extends SDLActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        CrashLog.install(this);
         super.onCreate(savedInstanceState);
         // Target 36+: the back gesture and the navigation bar's back no longer
         // reach onBackPressed(); they invoke this callback instead.
@@ -351,6 +360,7 @@ public final class GameActivity extends SDLActivity {
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT,
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT));
         setFpsOverlayVisible(LauncherSettings.showFps(this));
+        Rendimiento.aplicarSostenido(this);
         restoreFullscreen();
     }
 
