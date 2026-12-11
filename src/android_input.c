@@ -142,6 +142,74 @@ static SDL_GameController *controller_locked(DWORD port)
     return port == 0 && !pads[0] ? touch : pads[port];
 }
 
+/* Cheat codes from the quick menu: the game's own button sequences, typed for
+ * player one one button at a time. While a sequence runs the player's own
+ * input is held back so a stray touch cannot break it. Guarded by the
+ * joystick lock like the rest of the routing. */
+#define CHEAT_MAX 96
+#define CHEAT_DOWN_MS 120
+#define CHEAT_STEP_MS 280
+static struct { uint16_t digital; int8_t analog; } cheat_steps[CHEAT_MAX];
+static int cheat_count;
+static Uint32 cheat_start;
+
+int android_input_cheat(const char *sequence, int delay_ms)
+{
+    int count = 0;
+    char token[4];
+    const char *p = sequence;
+    if (!p) return 0;
+    SDL_LockJoysticks();
+    while (*p && count < CHEAT_MAX) {
+        int n = 0;
+        while (*p == ',' || *p == ' ') p++;
+        while (*p && *p != ',' && *p != ' ' && n < 3) token[n++] = *p++;
+        while (*p && *p != ',' && *p != ' ') p++;
+        token[n] = 0;
+        if (!n) break;
+        uint16_t digital = 0;
+        int analog = -1;
+        if (!strcmp(token, "U")) digital = XBOX_GAMEPAD_DPAD_UP;
+        else if (!strcmp(token, "D")) digital = XBOX_GAMEPAD_DPAD_DOWN;
+        else if (!strcmp(token, "L")) digital = XBOX_GAMEPAD_DPAD_LEFT;
+        else if (!strcmp(token, "R")) digital = XBOX_GAMEPAD_DPAD_RIGHT;
+        else if (!strcmp(token, "A")) analog = XBOX_BUTTON_A;
+        else if (!strcmp(token, "B")) analog = XBOX_BUTTON_B;
+        else if (!strcmp(token, "X")) analog = XBOX_BUTTON_X;
+        else if (!strcmp(token, "Y")) analog = XBOX_BUTTON_Y;
+        else if (!strcmp(token, "K")) analog = XBOX_BUTTON_BLACK;
+        else if (!strcmp(token, "W")) analog = XBOX_BUTTON_WHITE;
+        else if (!strcmp(token, "LT")) analog = XBOX_BUTTON_LTRIGGER;
+        else if (!strcmp(token, "RT")) analog = XBOX_BUTTON_RTRIGGER;
+        else if (!strcmp(token, "_")) { }                 /* a pause: nothing pressed */
+        else { count = 0; break; }                       /* unknown button: type nothing */
+        cheat_steps[count].digital = digital;
+        cheat_steps[count].analog = (int8_t)analog;
+        count++;
+    }
+    cheat_count = count;
+    cheat_start = SDL_GetTicks() + (Uint32)(delay_ms > 0 ? delay_ms : 0);
+    SDL_UnlockJoysticks();
+    NFS_LOG_INFO("input", "[CHEAT] typing %d buttons: %s\n", count, sequence);
+    return count;
+}
+
+static void apply_cheat(XBOX_GAMEPAD *gamepad)
+{
+    if (!cheat_count) return;
+    Sint32 t = (Sint32)(SDL_GetTicks() - cheat_start);
+    memset(gamepad, 0, sizeof(*gamepad));
+    if (t < 0) return;
+    int step = t / CHEAT_STEP_MS;
+    if (step >= cheat_count) {
+        cheat_count = 0;
+        return;
+    }
+    if (t % CHEAT_STEP_MS >= CHEAT_DOWN_MS) return;     /* released between presses */
+    gamepad->wButtons = cheat_steps[step].digital;
+    if (cheat_steps[step].analog >= 0) gamepad->bAnalogButtons[cheat_steps[step].analog] = 255;
+}
+
 static void read_gamepad(SDL_GameController *pad, XBOX_GAMEPAD *gamepad)
 {
     static const SDL_GameControllerButton digital[] = {
@@ -199,6 +267,7 @@ DWORD xbox_InputGetState(DWORD port, XBOX_INPUT_STATE *state)
         if (abs(sensor.sThumbLY) > abs(state->Gamepad.sThumbLY))
             state->Gamepad.sThumbLY = sensor.sThumbLY;
     }
+    if (port == 0) apply_cheat(&state->Gamepad);
     if (port == 0 && android_input_trace_enabled()) {
         static XBOX_GAMEPAD previous;
         static int initialized, previous_physical;

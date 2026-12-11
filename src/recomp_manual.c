@@ -1083,6 +1083,20 @@ static void options_save(void)
 
 #ifdef __ANDROID__
 #include <jni.h>
+#include "android_input.h"
+/* Quick menu's Cheats: the game types the code as if player one pressed it. */
+JNIEXPORT jint JNICALL Java_org_nfsu_android_GameActivity_nativeCheat(JNIEnv *env, jclass cls,
+                                                                     jstring sequence, jint delay_ms)
+{
+    (void)cls;
+    if (!sequence) return 0;
+    const char *text = (*env)->GetStringUTFChars(env, sequence, NULL);
+    if (!text) return 0;
+    int count = android_input_cheat(text, delay_ms);
+    (*env)->ReleaseStringUTFChars(env, sequence, text);
+    return count;
+}
+
 /* Quick menu (GameActivity, UI thread): the same rows as Options -> Camera
  * plus FSR Sharpness, applied at once and saved like the in-game rows. */
 JNIEXPORT jint JNICALL Java_org_nfsu_android_GameActivity_nativeOptionCount(JNIEnv *env, jclass cls)

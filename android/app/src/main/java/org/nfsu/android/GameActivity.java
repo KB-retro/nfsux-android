@@ -583,6 +583,8 @@ public final class GameActivity extends SDLActivity {
     static native void nativeSetFastCores(boolean on);
     static native boolean nativeTouchWithController();
     static native void nativeSetTouchWithController(boolean on);
+    /** Types the game's own cheat code for player one (recomp_manual.c, android_input.c). */
+    static native int nativeCheat(String sequence, int delayMs);
 
     private static native void nativeSurfaceChanged(Surface surface, int width, int height);
 

@@ -117,6 +117,11 @@ final class QuickMenuDialog {
                         new Runnable() { @Override public void run() { activity.openLauncher(); } });
             }
         });
+        tile(tiles, "🎲", t("Trucos", "Cheats"), new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                Trucos.mostrar(activity, new Runnable() { @Override public void run() { close(); } });
+            }
+        });
         tile(tiles, "✕", t("Salir", "Exit"), new View.OnClickListener() {
             @Override public void onClick(View v) {
                 confirm(activity.getString(R.string.quick_exit), activity.getString(R.string.quick_exit_confirm),
