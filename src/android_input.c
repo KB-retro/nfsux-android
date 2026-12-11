@@ -146,7 +146,7 @@ static SDL_GameController *controller_locked(DWORD port)
  * player one one button at a time. While a sequence runs the player's own
  * input is held back so a stray touch cannot break it. Guarded by the
  * joystick lock like the rest of the routing. */
-#define CHEAT_MAX 96
+#define CHEAT_MAX 256
 #define CHEAT_DOWN_MS 100
 #define CHEAT_STEP_MS 210
 static struct { uint16_t digital; int8_t analog; } cheat_steps[CHEAT_MAX];

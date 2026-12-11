@@ -47,9 +47,10 @@ sin emulador.
   carrera, y desde él cambias gráficos, FSR, volumen, contador de FPS,
   vibración y controles táctiles al momento. También hace **capturas de
   pantalla**, muestra batería, hora y temperatura, y vuelve al lanzador o sale.
-- **Trucos** del juego original (todas las pistas de circuito, drag, drift y
-  sprint, física de drift, piezas de nivel 1 y 2): eliges uno en el menú principal
-  y la app pulsa la combinación por ti.
+- **Trucos** del juego original: todas las pistas, física de drift, mejoras de
+  rendimiento y visuales, y coches (Skyline, Supra, RSX, 350Z… y los de Rob
+  Zombie, Mystikal, Petey Pablo y Lost Prophets). Eliges uno en el menú
+  principal y la app pulsa la combinación por ti (Ⓑ la cancela).
 - **Botón ☰ flotante** para jugar sin mando: se puede arrastrar y se esconde
   solo al conectar un mando.
 - Controles táctiles personalizables (tamaño, posición, opacidad, plantillas),

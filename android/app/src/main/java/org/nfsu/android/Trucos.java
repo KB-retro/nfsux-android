@@ -7,41 +7,62 @@ import android.widget.Toast;
 /**
  * The cheat codes of the Xbox version, typed for the player: the game reads them
  * as button presses on its main menu (circuit, drag, drift and sprint tracks,
- * drift physics, level 1 and 2 parts). Buttons: K = Black, W = White, LT / RT = L / R.
+ * drift physics, upgrades and cars). Buttons: K = Black, W = White, LT / RT = L / R.
  */
 final class Trucos {
     private Trucos() {}
 
     private static final String[][] CODIGOS = {
-        // Spanish name, English name, sequence
+        // Spanish name, English name, sequence. Codes from the Xbox version's cheat lists
+        // (K = Black, W = White, LT / RT = L / R); drift tracks: both versions found online.
         { "🏁 Todos los circuitos", "🏁 All circuit tracks", "D,RT,RT,RT,K,K,K,X" },
         { "🚦 Todas las pistas de drag", "🚦 All drag tracks", "R,X,L,RT,X,LT,W,K" },
-        { "🌀 Todas las pistas de drift", "🌀 All drift tracks", "R,R,R,R,L,K,RT,W" },
+        { "🌀 Todas las pistas de drift", "🌀 All drift tracks", "L,L,L,L,R,K,RT,W,_,R,R,R,R,L,K,RT,W" },
         { "💨 Todas las pistas de sprint", "💨 All sprint tracks", "U,K,K,K,RT,D,D,D" },
         { "🛞 Física de drift en todos los coches", "🛞 Drift physics on every car", "RT,U,U,U,D,D,D,LT" },
         { "🔧 Piezas de rendimiento nivel 1", "🔧 Level 1 performance parts", "K,K,RT,RT,L,R,L,R" },
         { "🔩 Piezas de rendimiento nivel 2", "🔩 Level 2 performance parts", "RT,RT,RT,RT,K,K,L,R" },
+        { "🎨 Piezas visuales nivel 2", "🎨 Level 2 visual parts", "D,L,U,D,RT,K,K,X" },
+        { "🚗 Acura Integra", "🚗 Acura Integra", "K,K,RT,K,W,LT,D,U" },
+        { "🚗 Acura RSX", "🚗 Acura RSX", "RT,K,D,L,U,R,L,R" },
+        { "🚗 Ford Focus", "🚗 Ford Focus", "L,R,U,RT,K,RT,K,U" },
+        { "🚗 Honda S2000", "🚗 Honda S2000", "U,U,D,D,U,L,X,K" },
+        { "🚗 Hyundai Tiburon", "🚗 Hyundai Tiburon", "L,R,L,R,U,D,U,D" },
+        { "🚗 Mitsubishi Lancer", "🚗 Mitsubishi Lancer", "L,L,L,RT,RT,K,K,W" },
+        { "🚗 Nissan 240SX", "🚗 Nissan 240SX", "U,D,L,R,X,RT,W,RT" },
+        { "🚗 Nissan 350Z", "🚗 Nissan 350Z", "R,R,D,U,X,LT,RT,W" },
+        { "🚗 Nissan Sentra", "🚗 Nissan Sentra", "R,R,R,W,W,K,K,U" },
+        { "🚗 Nissan Skyline", "🚗 Nissan Skyline", "D,D,LT,W,LT,W,LT,D" },
+        { "🚗 Nissan Nismo", "🚗 Nissan Nismo", "U,D,U,L,D,D,U,R" },
+        { "🚗 Subaru Impreza", "🚗 Subaru Impreza", "U,D,D,U,W,U,W,D" },
+        { "🚗 Toyota Supra", "🚗 Toyota Supra", "RT,RT,K,RT,K,RT,W,LT" },
+        { "🎤 Coche de Lost Prophets", "🎤 Lost Prophets car", "U,U,U,R,D,D,U,R" },
+        { "🎤 Coche de Mystikal", "🎤 Mystikal car", "U,R,U,U,D,R,U,R" },
+        { "🎤 Coche de Petey Pablo", "🎤 Petey Pablo car", "U,U,U,D,U,U,R" },
+        { "🎤 Coche de Rob Zombie", "🎤 Rob Zombie car", "U,L,U,U,D,L,U,R" },
     };
 
-    /** Every track code, one after another. */
-    private static String todasLasPistas() {
+    /** The codes from..to-1 one after another, with a short pause between them. */
+    private static String varios(int from, int to) {
         StringBuilder b = new StringBuilder();
-        for (int i = 0; i < 4; i++) {
+        for (int i = from; i < to; i++) {
             if (b.length() > 0) b.append(",_,");
             b.append(CODIGOS[i][2]);
         }
         return b.toString();
     }
 
+
     static void mostrar(final GameActivity a, final Runnable cerrarMenu) {
-        final String[] nombres = new String[CODIGOS.length + 1];
+        final String[] nombres = new String[CODIGOS.length + 2];
         nombres[0] = Estilo.t(a, "⭐ Desbloquear todas las pistas", "⭐ Unlock every track");
-        for (int i = 0; i < CODIGOS.length; i++) nombres[i + 1] = Estilo.t(a, CODIGOS[i][0], CODIGOS[i][1]);
+        nombres[1] = Estilo.t(a, "⭐ Todas las mejoras y coches (≈ 40 s)", "⭐ Every upgrade and car (≈ 40 s)");
+        for (int i = 0; i < CODIGOS.length; i++) nombres[i + 2] = Estilo.t(a, CODIGOS[i][0], CODIGOS[i][1]);
         new AlertDialog.Builder(a)
                 .setTitle(Estilo.t(a, "🎲 Trucos (úsalos en el menú principal)", "🎲 Cheats (use them on the main menu)"))
                 .setItems(nombres, new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface d, int which) {
-                        String code = which == 0 ? todasLasPistas() : CODIGOS[which - 1][2];
+                        String code = which == 0 ? varios(0, 4) : which == 1 ? varios(4, CODIGOS.length) : CODIGOS[which - 2][2];
                         cerrarMenu.run();
                         int n = 0;
                         try {
