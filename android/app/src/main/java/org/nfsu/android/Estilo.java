@@ -98,6 +98,12 @@ final class Estilo {
     /** Original backgrounds of the buttons that are showing the selection in theirs. */
     private static final java.util.WeakHashMap<View, android.graphics.drawable.Drawable> ORIGINAL =
             new java.util.WeakHashMap<>();
+    /** Selection frame and editing frame of each view prepared by foco(). */
+    private static final java.util.WeakHashMap<View, android.graphics.drawable.Drawable> MARCO =
+            new java.util.WeakHashMap<>(), MARCO_EDICION = new java.util.WeakHashMap<>();
+
+    /** Selector being changed with the controller (A enters, left/right change, A or B leave), or null. */
+    static View editando;
 
     /** Controller selection: a soft outer glow and a bright border. Buttons get it in their
      *  background (on some devices a Button's foreground is not drawn), other views as foreground. */
@@ -111,26 +117,55 @@ final class Estilo {
         GradientDrawable borde = new GradientDrawable();
         borde.setCornerRadius(dp(c, radio));
         borde.setStroke(dp(c, 2.5f), ACENTO);
-        final LayerDrawable marco = new LayerDrawable(new android.graphics.drawable.Drawable[] { halo, borde });
+        LayerDrawable marco = new LayerDrawable(new android.graphics.drawable.Drawable[] { halo, borde });
         int in = dp(c, 3);
         marco.setLayerInset(1, in, in, in, in);
+        MARCO.put(v, marco);
+        GradientDrawable ed = new GradientDrawable();          // editing: solid white border, tinted fill
+        ed.setCornerRadius(dp(c, radio));
+        ed.setStroke(dp(c, 3), Color.WHITE);
+        ed.setColor(Color.argb(60, 64, 200, 255));
+        MARCO_EDICION.put(v, ed);
         final View.OnFocusChangeListener previo = v.getOnFocusChangeListener();
         v.setOnFocusChangeListener(new View.OnFocusChangeListener() {
             @Override public void onFocusChange(View x, boolean f) {
                 if (previo != null) previo.onFocusChange(x, f);
-                if (!(x instanceof Button)) { x.setForeground(f ? marco : null); return; }
-                if (f && !ORIGINAL.containsKey(x)) {
-                    android.graphics.drawable.Drawable base = x.getBackground();
-                    ORIGINAL.put(x, base);
-                    x.setBackground(base == null ? marco
-                            : new LayerDrawable(new android.graphics.drawable.Drawable[] { base, marco }));
-                    x.animate().scaleX(1.04f).scaleY(1.04f).setDuration(90).start();
-                } else if (!f && ORIGINAL.containsKey(x)) {
-                    x.setBackground(ORIGINAL.remove(x));
-                    x.animate().scaleX(1f).scaleY(1f).setDuration(90).start();
-                }
+                if (!f && editando == x) editando = null;
+                resaltar(x, f);
             }
         });
+    }
+
+    /** Shows or hides the selection on v (also used without Android focus, by the quick menu). */
+    static void resaltar(View x, boolean f) {
+        android.graphics.drawable.Drawable marco = editando == x ? MARCO_EDICION.get(x) : MARCO.get(x);
+        if (marco == null) return;
+        if (!(x instanceof Button)) { x.setForeground(f ? marco : null); return; }
+        if (f) {
+            if (!ORIGINAL.containsKey(x)) ORIGINAL.put(x, x.getBackground());
+            android.graphics.drawable.Drawable base = ORIGINAL.get(x);
+            x.setBackground(base == null ? marco
+                    : new LayerDrawable(new android.graphics.drawable.Drawable[] { base, marco }));
+            x.animate().scaleX(1.04f).scaleY(1.04f).setDuration(90).start();
+        } else if (ORIGINAL.containsKey(x)) {
+            x.setBackground(ORIGINAL.remove(x));
+            x.animate().scaleX(1f).scaleY(1f).setDuration(90).start();
+        }
+    }
+
+    /** A on a selector: start or stop changing it. */
+    static void alternarEdicion(View v) {
+        if (!esSelector(v)) return;
+        View antes = editando;
+        editando = antes == v ? null : v;
+        if (antes != null && antes != v) resaltar(antes, antes.isFocused());
+        resaltar(v, true);
+    }
+
+    static void terminarEdicion() {
+        View v = editando;
+        editando = null;
+        if (v != null) resaltar(v, v.isFocused());
     }
 
     /** Give v the focus for a controller: requestFocusFromTouch also leaves Android's touch mode,
@@ -204,13 +239,6 @@ final class Estilo {
         l.addView(der, new LinearLayout.LayoutParams(fw, h));
         l.setClickable(true);
         l.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { paso.al(1); } });
-        l.setOnKeyListener(new View.OnKeyListener() {
-            @Override public boolean onKey(View v, int k, KeyEvent e) {
-                if (k != KeyEvent.KEYCODE_DPAD_LEFT && k != KeyEvent.KEYCODE_DPAD_RIGHT) return false;
-                if (e.getAction() == KeyEvent.ACTION_DOWN) paso.al(k == KeyEvent.KEYCODE_DPAD_RIGHT ? 1 : -1);
-                return true;
-            }
-        });
         l.setTag(paso);
         foco(l, 10);
         return l;

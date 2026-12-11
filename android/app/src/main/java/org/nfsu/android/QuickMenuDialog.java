@@ -41,12 +41,28 @@ final class QuickMenuDialog {
     private final GameActivity activity;
     private final Dialog dialog;
     private LinearLayout rows;
-    private View firstFocus;
+    private ScrollView scroll;
+    /** What the controller moves through: the tiles, then one selector per row. Android's own focus is
+     *  not used at all (it drew its whitish highlight and started in the middle of the list). */
+    private final java.util.List<java.util.List<View>> grid = new java.util.ArrayList<>();
+    private int selRow = -1, selCol;
+    private View marked;
     private boolean restartSettingChanged, withController;
 
     private QuickMenuDialog(GameActivity activity) {
         this.activity = activity;
-        dialog = new Dialog(activity, R.style.MenuRapido);
+        dialog = new Dialog(activity, R.style.MenuRapido) {
+            @Override public boolean dispatchKeyEvent(android.view.KeyEvent e) {
+                return controllerKey(e) || super.dispatchKeyEvent(e);
+            }
+            @Override public boolean dispatchGenericMotionEvent(android.view.MotionEvent e) {
+                return controllerMotion(e) || super.dispatchGenericMotionEvent(e);
+            }
+            @Override public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+                if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) mark(-1, 0);
+                return super.dispatchTouchEvent(e);
+            }
+        };
     }
 
     /** withController: opened from a controller (or one is connected), so the selection shows at once. */
@@ -98,11 +114,12 @@ final class QuickMenuDialog {
         // Action tiles.
         LinearLayout tiles = new LinearLayout(activity);
         tiles.setPadding(0, dp(8), 0, 0);
+        final java.util.List<View> tileRow = new java.util.ArrayList<>();
+        grid.add(tileRow);
         Button resume = tile(tiles, "▶", t("Continuar", "Continue"), new View.OnClickListener() {
             @Override public void onClick(View v) { close(); }
         });
         resume.setTextColor(Estilo.ACENTO);
-        firstFocus = resume;
         tile(tiles, "🎮", t("Controles táctiles", "Touch controls"), new View.OnClickListener() {
             @Override public void onClick(View v) {
                 dialog.dismiss();
@@ -129,6 +146,7 @@ final class QuickMenuDialog {
             }
         });
         panel.addView(tiles);
+        for (int i = 0; i < tiles.getChildCount(); i++) tileRow.add(tiles.getChildAt(i));
 
         View line = new View(activity);
         line.setBackgroundColor(Color.argb(70, 64, 200, 255));
@@ -139,12 +157,13 @@ final class QuickMenuDialog {
         // Settings: one «name  ◀ value ▶» per row, scrolled on short screens.
         rows = new LinearLayout(activity);
         rows.setOrientation(LinearLayout.VERTICAL);
-        ScrollView scroll = new ScrollView(activity);
+        scroll = new ScrollView(activity);
         scroll.setVerticalScrollBarEnabled(false);
         scroll.addView(rows);
         panel.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         addRows();
 
+        noAndroidFocus(panel);
         TextView help = Estilo.texto(activity, t("Ⓐ elegir · ◀ ▶ cambiar · Ⓑ volver al juego",
                 "Ⓐ select · ◀ ▶ change · Ⓑ back to the game"), 12, Estilo.TENUE, false);
         help.setPadding(dp(4), dp(8), 0, 0);
@@ -177,9 +196,112 @@ final class QuickMenuDialog {
         panel.setAlpha(0f);
         panel.setScaleX(0.96f); panel.setScaleY(0.96f);
         panel.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(160).start();
-        // Touch mode ignores requestFocus(): with a controller, leave it so the halo is there from the start
-        // (before, Android's own whitish highlight showed until the first move).
-        if (withController) Estilo.enfocar(firstFocus);
+        if (withController) mark(0, 0);                       // the selection starts on «Continue»
+    }
+
+    /** Nothing in the menu takes Android's focus (no whitish highlight, no focus jumps). */
+    private static void noAndroidFocus(View v) {
+        v.setFocusable(false);
+        v.setDefaultFocusHighlightEnabled(false);
+        if (v instanceof ViewGroup)
+            for (int i = 0; i < ((ViewGroup) v).getChildCount(); i++) noAndroidFocus(((ViewGroup) v).getChildAt(i));
+    }
+
+    // ---------------------------------------------------------------- controller
+    /** Selects grid[row][col] (row -1: nothing) and keeps it on screen. */
+    private void mark(int row, int col) {
+        View v = null;
+        if (row >= 0 && row < grid.size() && !grid.get(row).isEmpty()) {
+            col = Math.max(0, Math.min(col, grid.get(row).size() - 1));
+            v = grid.get(row).get(col);
+        } else {
+            row = -1;
+        }
+        if (marked != null && marked != v) Estilo.resaltar(marked, false);
+        selRow = row; selCol = col; marked = v;
+        if (v == null) return;
+        Estilo.resaltar(v, true);
+        if (row == 0) { scroll.smoothScrollTo(0, 0); return; }
+        final View target = v;
+        scroll.post(new Runnable() {
+            @Override public void run() {
+                android.graphics.Rect r = new android.graphics.Rect();
+                target.getDrawingRect(r);
+                rows.offsetDescendantRectToMyCoords(target, r);
+                int y = scroll.getScrollY(), h = scroll.getHeight();
+                if (r.top - dp(8) < y) scroll.smoothScrollTo(0, Math.max(0, r.top - dp(8)));
+                else if (r.bottom + dp(8) > y + h) scroll.smoothScrollTo(0, r.bottom + dp(8) - h);
+            }
+        });
+    }
+
+    private void move(int d) {
+        if (selRow < 0) { mark(0, 0); return; }                 // first push: only show the selection
+        if (d == View.FOCUS_UP || d == View.FOCUS_DOWN) {
+            int row = selRow + (d == View.FOCUS_DOWN ? 1 : -1);
+            if (row >= 0 && row < grid.size()) mark(row, row == 0 ? selCol : 0);
+        } else if (Estilo.esSelector(marked)) {
+            Estilo.pasar(marked, d == View.FOCUS_RIGHT ? 1 : -1);
+        } else {
+            mark(selRow, selCol + (d == View.FOCUS_RIGHT ? 1 : -1));
+        }
+    }
+
+    private boolean controllerKey(android.view.KeyEvent e) {
+        int k = e.getKeyCode();
+        boolean down = e.getAction() == android.view.KeyEvent.ACTION_DOWN;
+        int d = 0;
+        switch (k) {
+            case android.view.KeyEvent.KEYCODE_DPAD_UP: d = View.FOCUS_UP; break;
+            case android.view.KeyEvent.KEYCODE_DPAD_DOWN: d = View.FOCUS_DOWN; break;
+            case android.view.KeyEvent.KEYCODE_DPAD_LEFT: d = View.FOCUS_LEFT; break;
+            case android.view.KeyEvent.KEYCODE_DPAD_RIGHT: d = View.FOCUS_RIGHT; break;
+            default: break;
+        }
+        if (d != 0) { if (down) move(d); return true; }
+        if (k == android.view.KeyEvent.KEYCODE_BUTTON_A || k == android.view.KeyEvent.KEYCODE_DPAD_CENTER
+                || k == android.view.KeyEvent.KEYCODE_ENTER || k == android.view.KeyEvent.KEYCODE_BUTTON_START) {
+            if (!down || e.getRepeatCount() != 0) return true;
+            if (marked == null) mark(0, 0);
+            else if (Estilo.esSelector(marked)) Estilo.pasar(marked, 1);
+            else marked.performClick();
+            return true;
+        }
+        if (k == android.view.KeyEvent.KEYCODE_BUTTON_B || k == android.view.KeyEvent.KEYCODE_BACK) {
+            if (down && e.getRepeatCount() == 0) dialog.cancel();
+            return true;
+        }
+        return false;
+    }
+
+    /** Stick or hat: one step at once, then a steady repeat while held. */
+    private int stickDir;
+    private final Runnable stickRepeat = new Runnable() {
+        @Override public void run() {
+            if (stickDir == 0 || !dialog.isShowing()) return;
+            move(stickDir);
+            scroll.postDelayed(this, 140);
+        }
+    };
+
+    private boolean controllerMotion(android.view.MotionEvent ev) {
+        if (!ev.isFromSource(android.view.InputDevice.SOURCE_JOYSTICK)) return false;
+        float x = ev.getAxisValue(android.view.MotionEvent.AXIS_HAT_X), y = ev.getAxisValue(android.view.MotionEvent.AXIS_HAT_Y);
+        if (Math.abs(x) < 0.5f && Math.abs(y) < 0.5f) {
+            x = ev.getAxisValue(android.view.MotionEvent.AXIS_X);
+            y = ev.getAxisValue(android.view.MotionEvent.AXIS_Y);
+        }
+        float ax = Math.abs(x), ay = Math.abs(y);
+        int d = 0;
+        if (Math.max(ax, ay) > 0.55f) d = ax > ay ? (x > 0 ? View.FOCUS_RIGHT : View.FOCUS_LEFT)
+                : (y > 0 ? View.FOCUS_DOWN : View.FOCUS_UP);
+        else if (Math.max(ax, ay) > 0.35f && stickDir != 0) d = stickDir;
+        if (d != stickDir) {
+            scroll.removeCallbacks(stickRepeat);
+            stickDir = d;
+            if (d != 0) { move(d); scroll.postDelayed(stickRepeat, 380); }
+        }
+        return true;
     }
 
     private Button tile(LinearLayout parent, String icon, String name, View.OnClickListener l) {
@@ -403,6 +525,9 @@ final class QuickMenuDialog {
             @Override public void al(int i) { row.set(i); }
         });
         line.addView(selector, new LinearLayout.LayoutParams(dp(220), ViewGroup.LayoutParams.WRAP_CONTENT));
+        java.util.List<View> cell = new java.util.ArrayList<>();
+        cell.add(selector);
+        grid.add(cell);
         rows.addView(line, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
     }

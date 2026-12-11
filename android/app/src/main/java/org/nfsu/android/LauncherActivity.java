@@ -393,6 +393,7 @@ public final class LauncherActivity extends Activity {
     }
 
     private void buildOptions() {
+        Estilo.editando = null;
         String[] names = tabNames();
         tabs.removeAllViews();
         for (int i = 0; i < names.length; i++) {
@@ -427,9 +428,12 @@ public final class LauncherActivity extends Activity {
             lp.topMargin = dp(6);
             if (tab != SAVES_TAB) options.addView(reset, lp);
             TextView notice = Estilo.texto(this, t("Las opciones se guardan al momento y se aplican al iniciar el juego. "
-                    + "Durante la partida, el menú rápido cambia las gráficas al instante.",
+                    + "Durante la partida, el menú rápido cambia las gráficas al instante.\n"
+                    + "Con mando: Ⓐ sobre un ajuste para cambiarlo con ◀ ▶, Ⓐ o Ⓑ para terminar; L1 / R1 cambian de sección.",
                     "Options are saved at once and apply when the game starts. "
-                    + "While playing, the quick menu changes the picture options instantly."), 11, Estilo.TENUE, false);
+                    + "While playing, the quick menu changes the picture options instantly.\n"
+                    + "Controller: Ⓐ on a setting to change it with ◀ ▶, Ⓐ or Ⓑ to finish; L1 / R1 switch sections."),
+                    11, Estilo.TENUE, false);
             notice.setPadding(dp(4), dp(8), dp(4), 0);
             options.addView(notice);
         }
@@ -1002,7 +1006,11 @@ public final class LauncherActivity extends Activity {
             }
             return;
         }
-        if ((d == View.FOCUS_LEFT || d == View.FOCUS_RIGHT) && Estilo.pasar(f, d == View.FOCUS_RIGHT ? 1 : -1)) return;
+        // A selector changes with left/right only after A (as in Mewgatitos): otherwise left goes back to the sections.
+        if (Estilo.editando == f) {
+            if (d == View.FOCUS_LEFT || d == View.FOCUS_RIGHT) { Estilo.pasar(f, d == View.FOCUS_RIGHT ? 1 : -1); return; }
+            Estilo.terminarEdicion();
+        }
         List<View> row = rowOf(f);
         int col = row.indexOf(f);
         if (d == View.FOCUS_LEFT || d == View.FOCUS_RIGHT) {
@@ -1068,11 +1076,17 @@ public final class LauncherActivity extends Activity {
                 }
                 return true;
             }
+            View focused = getCurrentFocus();
+            if (Estilo.esSelector(focused)) {                     // A: start / stop changing this setting
+                if (down && e.getRepeatCount() == 0) Estilo.alternarEdicion(focused);
+                return true;
+            }
             e = new KeyEvent(e.getDownTime(), e.getEventTime(), e.getAction(), KeyEvent.KEYCODE_DPAD_CENTER,
                     e.getRepeatCount(), e.getMetaState(), e.getDeviceId(), e.getScanCode(), e.getFlags(),
                     InputDevice.SOURCE_DPAD);
         } else if (k == KeyEvent.KEYCODE_BUTTON_B || k == KeyEvent.KEYCODE_BACK) {
             if (!down || e.getRepeatCount() != 0) return true;
+            if (Estilo.editando != null) { Estilo.terminarEdicion(); return true; }
             View f = getCurrentFocus();
             if (panelOpen() && f != null && inside(f, options)) focus(tabs.getChildAt(tab));
             else if (panelOpen()) closePanel();
