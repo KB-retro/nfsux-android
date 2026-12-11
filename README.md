@@ -48,7 +48,7 @@ sin emulador.
   vibración y controles táctiles al momento. También hace **capturas de
   pantalla**, muestra batería, hora y temperatura, y vuelve al lanzador o sale.
 - **Trucos** del juego original (todas las pistas de circuito, drag, drift y
-  sprint, física de drift, piezas de nivel 1): eliges uno en el menú principal
+  sprint, física de drift, piezas de nivel 1 y 2): eliges uno en el menú principal
   y la app pulsa la combinación por ti.
 - **Botón ☰ flotante** para jugar sin mando: se puede arrastrar y se esconde
   solo al conectar un mando.

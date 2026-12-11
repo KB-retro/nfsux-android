@@ -197,8 +197,17 @@ final class QuickMenuDialog {
             window.getAttributes().layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
         }
+        noAndroidFocus(shade);
         dialog.show();
         if (window != null) {
+            // Android can focus nothing in this window (its whitish highlight came back after touches);
+            // the menu's own selection handles the controller in dispatchKeyEvent.
+            View decor = window.getDecorView();
+            decor.setDefaultFocusHighlightEnabled(false);
+            if (decor instanceof ViewGroup)
+                ((ViewGroup) decor).setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+            View focused = decor.findFocus();
+            if (focused != null) focused.clearFocus();
             android.view.WindowInsetsController controller = window.getInsetsController();
             if (controller != null) {
                 controller.setSystemBarsBehavior(android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);

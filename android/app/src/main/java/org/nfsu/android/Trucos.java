@@ -7,7 +7,7 @@ import android.widget.Toast;
 /**
  * The cheat codes of the Xbox version, typed for the player: the game reads them
  * as button presses on its main menu (circuit, drag, drift and sprint tracks,
- * drift physics, level 1 parts). Buttons: K = Black, W = White, LT / RT = L / R.
+ * drift physics, level 1 and 2 parts). Buttons: K = Black, W = White, LT / RT = L / R.
  */
 final class Trucos {
     private Trucos() {}
@@ -20,6 +20,7 @@ final class Trucos {
         { "💨 Todas las pistas de sprint", "💨 All sprint tracks", "U,K,K,K,RT,D,D,D" },
         { "🛞 Física de drift en todos los coches", "🛞 Drift physics on every car", "RT,U,U,U,D,D,D,LT" },
         { "🔧 Piezas de rendimiento nivel 1", "🔧 Level 1 performance parts", "K,K,RT,RT,L,R,L,R" },
+        { "🔩 Piezas de rendimiento nivel 2", "🔩 Level 2 performance parts", "RT,RT,RT,RT,K,K,L,R" },
     };
 
     /** Every track code, one after another. */
