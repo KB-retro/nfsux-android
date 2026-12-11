@@ -47,7 +47,7 @@ final class QuickMenuDialog {
     private final java.util.List<java.util.List<View>> grid = new java.util.ArrayList<>();
     private int selRow = -1, selCol;
     private View marked;
-    private boolean restartSettingChanged, withController;
+    private boolean restartSettingChanged, withController, backDown;
 
     private QuickMenuDialog(GameActivity activity) {
         this.activity = activity;
@@ -306,8 +306,10 @@ final class QuickMenuDialog {
             }
             return true;
         }
+        // Back / B close on release, so the release does not reach the game and open the menu again.
         if (k == android.view.KeyEvent.KEYCODE_BUTTON_B || k == android.view.KeyEvent.KEYCODE_BACK) {
-            if (down && e.getRepeatCount() == 0) dialog.cancel();
+            if (down) backDown = true;
+            else if (backDown && !e.isCanceled()) dialog.cancel();
             return true;
         }
         return false;

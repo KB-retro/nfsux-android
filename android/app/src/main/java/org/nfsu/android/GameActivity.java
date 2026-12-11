@@ -225,10 +225,16 @@ public final class GameActivity extends SDLActivity {
     // Back opens the quick menu; leaving the game is its "Exit game" entry.
     @Override public void onBackPressed() {
         if (editorToolbar != null) closeTouchEditor(false);
-        else showQuickMenu();
+        else if (!justClosedMenu()) showQuickMenu();
     }
 
     private android.app.Dialog quickMenu;
+    private long menuClosedAt;
+
+    /** Back that closed the quick menu must not open it again straight away. */
+    private boolean justClosedMenu() {
+        return android.os.SystemClock.uptimeMillis() - menuClosedAt < 400;
+    }
     private boolean selectHeld, startHeld;
 
     private void showQuickMenu() { showQuickMenu(Estilo.hayMando(), false); }
@@ -252,6 +258,7 @@ public final class GameActivity extends SDLActivity {
         quickMenu.setOnDismissListener(new android.content.DialogInterface.OnDismissListener() {
             @Override public void onDismiss(android.content.DialogInterface dialog) {
                 quickMenu = null;
+                menuClosedAt = android.os.SystemClock.uptimeMillis();
                 updateMenuButton();
                 restoreFullscreen();
             }
@@ -428,7 +435,7 @@ public final class GameActivity extends SDLActivity {
         // SDL takes it as a controller button, so open the quick menu here.
         int code = event.getKeyCode();
         if (code == android.view.KeyEvent.KEYCODE_BACK) {
-            if (event.getAction() == android.view.KeyEvent.ACTION_UP && !event.isCanceled())
+            if (event.getAction() == android.view.KeyEvent.ACTION_UP && !event.isCanceled() && !justClosedMenu())
                 showQuickMenu(fromController(event) || Estilo.hayMando());
             return true;
         }
