@@ -14,7 +14,7 @@ final class TouchControlArtwork {
         R.drawable.touch_pause, R.drawable.touch_gas, R.drawable.touch_brake,
         R.drawable.touch_handbrake, R.drawable.touch_shift_up, R.drawable.touch_shift_down,
         R.drawable.touch_nitro, R.drawable.touch_left, R.drawable.touch_right,
-        R.drawable.touch_camera, R.drawable.touch_reset
+        R.drawable.touch_camera
     };
 
     private final Bitmap[] images = new Bitmap[RESOURCES.length];
@@ -30,7 +30,7 @@ final class TouchControlArtwork {
         }
     }
 
-    void draw(Canvas canvas, int index, RectF bounds, boolean down, float opacity) {
+    void draw(Canvas canvas, int index, RectF bounds, boolean down) {
         Bitmap image = images[index];
         float scale = Math.min(bounds.width() / image.getWidth(),
                 bounds.height() / image.getHeight());
@@ -38,7 +38,7 @@ final class TouchControlArtwork {
         float halfHeight = image.getHeight() * scale / 2;
         destination.set(bounds.centerX() - halfWidth, bounds.centerY() - halfHeight,
                 bounds.centerX() + halfWidth, bounds.centerY() + halfHeight);
-        paint.setAlpha(Math.round((down ? 255 : 230) * opacity));
+        paint.setAlpha(down ? 255 : 230);
         paint.setColorFilter(down ? pressed : null);
         canvas.drawBitmap(image, null, destination, paint);
     }

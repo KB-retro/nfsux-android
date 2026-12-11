@@ -200,30 +200,6 @@ def _localize_leaf_registers(lines, instructions, start, end):
     return out
 
 
-def _scope_register_block_aliases(lines):
-    """Preserve locals shadowing g_* when block builds make g_* macros.
-
-    Helpers defined in recomp_types.h already bind to the real TLS block.
-    Only localized names lose their aliases, for this function's body; other
-    registers and subsequent functions must continue to address TLS.
-    """
-    import re
-    names = sorted(set(re.findall(
-        r"\b(?:uint32_t|RecompMmx|int|double\s*\*\s*const)\s+"
-        r"(g_(?:e[abcd]x|e[sd]i|e[bs]p|mm[0-7]|fp_stack|fp_top))\s*=",
-        "\n".join(lines))))
-    if not names:
-        return lines
-    before = ["#ifdef RECOMP_REGISTER_BLOCK"]
-    before.extend(f"#undef {name}" for name in names)
-    before.append("#endif")
-    after = ["#ifdef RECOMP_REGISTER_BLOCK"]
-    after.extend(f"#define {name} (g_recomp_registers.r_{name[2:]})"
-                 for name in names)
-    after.append("#endif")
-    return before + lines + after + [""]
-
-
 def _wrap_calls(line, call_re, spill, reload):
     """Put `spill` right before every call in `line` and `reload` right after
     the call's own statement, so pushes on the same line (arguments, the
@@ -595,8 +571,7 @@ class FunctionTranslator:
     def __init__(self, xbe_data, func_db, label_db=None, classification_db=None,
                  abi_db=None, seh_prolog=None, seh_epilog=None,
                  setjmp_fn=None, longjmp_fn=None,
-                 trace_functions=None, force_returns=None, icall_sites=None,
-                 load32_hooks=None):
+                 trace_functions=None, force_returns=None, icall_sites=None):
         """
         xbe_data: bytes - raw XBE file contents
         icall_sites: dict - call-site VA -> [target VAs] a recorded run saw
@@ -619,7 +594,7 @@ class FunctionTranslator:
         self.lifter = Lifter(func_db=func_db, label_db=label_db, abi_db=abi_db,
                              xbe_data=xbe_data, seh_prolog=seh_prolog,
                              setjmp_fn=setjmp_fn, longjmp_fn=longjmp_fn,
-                             seh_epilog=seh_epilog, load32_hooks=load32_hooks)
+                             seh_epilog=seh_epilog)
         self.owned_function_starts = set()
         self.recovered_function_starts = set()
         self.coalesced_function_starts = set()
@@ -2640,7 +2615,7 @@ class FunctionTranslator:
         lines.append(f"}}")
         lines.append(f"")
 
-        return "\n".join(_scope_register_block_aliases(lines))
+        return "\n".join(lines)
 
     def _find_used_registers(self, instructions):
         """Find which 32-bit registers are referenced by any instruction."""
@@ -2685,7 +2660,7 @@ class BatchTranslator:
                  output_dir=None, seh_prolog=None, seh_epilog=None,
                  trace_functions=None, force_returns=None,
                  coalesce_json_paths=None, protected_function_starts=None,
-                 icall_sites_json_path=None, load32_hooks=None):
+                 icall_sites_json_path=None):
         self.xbe_path = xbe_path
         # Per-site indirect-call targets. A saturated site reached more
         # targets than the runtime records, so it is never guarded.
@@ -2751,8 +2726,7 @@ class BatchTranslator:
             self.classification_db, self.abi_db,
             seh_prolog=0, seh_epilog=0,
             trace_functions=trace_functions,
-            force_returns=force_returns, icall_sites=self.icall_sites,
-            load32_hooks=load32_hooks)
+            force_returns=force_returns, icall_sites=self.icall_sites)
         self.translator.protected_function_starts = set(
             protected_function_starts or ())
         for explicit_helper in (seh_prolog, seh_epilog):
@@ -3159,10 +3133,6 @@ class BatchTranslator:
             print(f"  WARNING: could not write recomp_types.h ({e}); copy "
                   f"it from templates/runtime/ by hand or the build will "
                   f"not find it", file=sys.stderr)
-
-        registers_src = os.path.join(os.path.dirname(types_src), "recomp_registers.h")
-        with open(registers_src, encoding="utf-8") as src:
-            write_if_changed(os.path.join(output_dir, "recomp_registers.h"), src.read())
 
         # Split translations into chunks and write .c files
         generated_files = [header_path]

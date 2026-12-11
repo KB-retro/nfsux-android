@@ -753,7 +753,7 @@ public final class LauncherActivity extends Activity {
         try {
             startActivityForResult(intent, request);
         } catch (ActivityNotFoundException exception) {
-            Toast.makeText(this, R.string.touch_preset_picker_unavailable, Toast.LENGTH_LONG).show();
+            Toast.makeText(this, t("El selector de archivos del sistema no está disponible", "The system file picker is unavailable"), Toast.LENGTH_LONG).show();
         }
     }
 

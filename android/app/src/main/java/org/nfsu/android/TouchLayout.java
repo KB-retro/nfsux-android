@@ -11,17 +11,16 @@ import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
 
-/** Button opacity, sizes and normalized centers; NaN means the original position. */
+/** Normalized button centers; NaN means the original, aspect-aware position. */
 final class TouchLayout {
     static final float MIN_SIZE = 0.5f, MAX_SIZE = 2.0f;
     static final String[] IDS = {
         "menu", "gas", "brake", "handbrake", "shift-up", "shift-down",
-        "nitro", "left", "right", "camera", "reset"
+        "nitro", "left", "right", "camera"
     };
     private final float[] sizes = new float[IDS.length];
     private final float[] x = new float[IDS.length];
     private final float[] y = new float[IDS.length];
-    private float opacity = 1f;
 
     TouchLayout() {
         for (int i = 0; i < IDS.length; i++) {
@@ -35,15 +34,7 @@ final class TouchLayout {
         System.arraycopy(sizes, 0, result.sizes, 0, sizes.length);
         System.arraycopy(x, 0, result.x, 0, x.length);
         System.arraycopy(y, 0, result.y, 0, y.length);
-        result.opacity = opacity;
         return result;
-    }
-
-    float getOpacity() { return opacity; }
-    void setOpacity(float value) {
-        if (!Float.isFinite(value) || value < 0 || value > 1)
-            throw new IllegalArgumentException("Invalid button opacity");
-        opacity = value;
     }
 
     float getSize(int index) { return sizes[index]; }
@@ -90,8 +81,6 @@ final class TouchLayout {
                 throw new IOException("Unsupported touch layout");
             }
             TouchLayout layout = new TouchLayout();
-            if (root.hasAttribute("opacity"))
-                layout.setOpacity(Float.parseFloat(root.getAttribute("opacity")));
             boolean[] seen = new boolean[IDS.length];
             NodeList buttons = root.getElementsByTagName("button");
             if (buttons.getLength() < 9 || buttons.getLength() > IDS.length) throw new IOException("Missing buttons");
@@ -110,7 +99,8 @@ final class TouchLayout {
                             Float.parseFloat(button.getAttribute("y")));
                 }
             }
-            // Version 1 predates camera and reset. Older layouts use their defaults.
+            // Version 1 predates the camera button. Require the original nine;
+            // older layouts get the new camera button at its default position.
             for (int i = 0; i < 9; i++) {
                 if (!seen[i]) throw new IOException("Missing button: " + IDS[i]);
             }
@@ -123,8 +113,7 @@ final class TouchLayout {
     }
 
     void write(OutputStream output) throws IOException {
-        StringBuilder xml = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<touch-controls version=\"1\" opacity=\"");
-        xml.append(opacity).append("\">\n");
+        StringBuilder xml = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<touch-controls version=\"1\">\n");
         for (int i = 0; i < IDS.length; i++) {
             xml.append("  <button id=\"").append(IDS[i]).append("\" size=\"").append(sizes[i]);
             if (hasPosition(i)) {

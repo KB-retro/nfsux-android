@@ -21,9 +21,6 @@
 #include "android_env.h"
 #include "android_input_trace.h"
 #include "android_logs.h"
-#include "android_runtime_options.h"
-#include "../xboxrecomp/src/kernel/video_layout.h"
-#include "widescreen.h"
 #include <fcntl.h>
 
 int android_host_boot(int argc, char **argv)
@@ -66,9 +63,6 @@ int android_host_boot(int argc, char **argv)
     if (log_flags >= 0) fcntl(fileno(stdout), F_SETFL, log_flags | O_APPEND);
     if (!android_logs_start())
         NFS_LOG_WARN("system", "zlog unavailable; using nfsu1.log only");
-    char adaptive_wide[PROP_VALUE_MAX] = {0};
-    __system_property_get("debug.nfsu.adaptive_wide", adaptive_wide);
-    nfsu_widescreen_configure(adaptive_wide);
     NFS_LOG_INFO("system", "[ANDROID] input trace=%d (RECOMP_INPUT_TRACE)\n",
             android_input_trace_enabled());
     setenv("RECOMP_QUIET", "1", 0);
@@ -76,7 +70,7 @@ int android_host_boot(int argc, char **argv)
     NFS_LOG_INFO("system", "[ANDROID] detailed diagnostics=%d\n", nfsu_diagnostics_enabled);
     char perf_mode[PROP_VALUE_MAX] = {0};
     __system_property_get("debug.nfsu.perf", perf_mode);
-    nfsu_perf_enabled = android_runtime_option_enabled(perf_mode, nfsu_diagnostics_enabled);
+    nfsu_perf_enabled = strcmp(perf_mode, "0") != 0;
     NFS_LOG_INFO("system", "[ANDROID] performance counters=%d\n", nfsu_perf_enabled);
     setenv("NFSU2_GAME_DIR", argv[1], 1);
     setenv("NFSU2_SAVE_DIR", save, 1);
@@ -98,7 +92,7 @@ int android_host_boot(int argc, char **argv)
     NFS_LOG_INFO("system", "[ANDROID] guest scheduler=%s\n", getenv("RECOMP_GUEST_SCHEDULER"));
     char executor[PROP_VALUE_MAX] = {0};
     __system_property_get("debug.nfsu.executor", executor);
-    setenv("RECOMP_GUEST_EXECUTOR", android_runtime_option_enabled(executor, 1) ? "1" : "0", 1);
+    setenv("RECOMP_GUEST_EXECUTOR", strcmp(executor, "1") == 0 ? "1" : "0", 1);
     NFS_LOG_INFO("system", "[ANDROID] guest executor=%s (experimental)\n", getenv("RECOMP_GUEST_EXECUTOR"));
     setenv("RECOMP_CULL", "0", 0);
     setenv("RECOMP_VK_INSTANCE", "0", 0);
@@ -149,9 +143,6 @@ JNIEXPORT void JNICALL Java_org_nfsu_android_GameActivity_nativeSurfaceChanged(
     host_window.window = window;
     host_window.width = width;
     host_window.height = height;
-    if (window && width > 0 && height > 0)
-        xbox_video_set_output_size((uint32_t)(width > height ? width : height),
-                                   (uint32_t)(width > height ? height : width));   /* landscape only */
     menu_touch_cancel();
     race_touch_cancel();
     if (old != window) host_window.generation++;

@@ -1,7 +1,9 @@
 /* Retail scanner ABI and semantic event gating without a running guest. */
 #include <assert.h>
 #include "../src/recomp_manual.c"
-#include "manual_registers.h"
+ptrdiff_t g_xbox_mem_offset;
+RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
+RECOMP_TLS uint32_t g_ebx, g_esi, g_edi, g_ebp, g_seh_ebp;
 static unsigned char ram[0x300000];
 static unsigned expected;
 static const uint32_t raw = 0x20000, binding = 0x21000;

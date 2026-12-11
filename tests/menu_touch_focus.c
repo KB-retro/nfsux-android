@@ -5,7 +5,6 @@
 #include <stdio.h>
 #include <math.h>
 #include <string.h>
-#include <time.h>
 #include "recomp_types.h"
 #include "menu_touch.h"
 #include "feng_touch.h"
@@ -21,22 +20,9 @@ static const uint32_t feng = 0x12000, package = 0x18000;
 static const uint32_t yes = 0x20000, no = 0x21000;
 static uint32_t expected;
 static uint32_t expected_message = 0x406415E3u;
-static uint32_t backdrop_dispatch_package;
 static int presses, focus_changes, steal_focus, controller_selects;
 static int palette_updates, palette_previews, focus_flushes;
 static int vinyl_color_workflow, invalidate_on_focus, unscoped_hit;
-static int trade_footer_allocation;
-void sub_000DC410(void)
-{
-    uint32_t object = MEM32(g_esp + 4), text = MEM32(g_esp + 8);
-    assert(object == yes || object == no);
-    uint32_t owned = object == yes ? 0x3D000 : 0x3D040;
-    const char *source = (const char *)XBOX_PTR(text);
-    for (unsigned j = 0; j <= strlen(source); j++) MEM16(owned + j * 2) = source[j];
-    MEM32(object + 0x60) = owned; /* native setter owns a separate allocation */
-    MEM32(object + 0x1C) |= 2;
-    g_esp += 4; /* cdecl */
-}
 static unsigned draw_mask = 3;
 static int keyboard_layout, stale_mouse_edge, carousel_layout;
 void sub_000D8B10(void);
@@ -168,7 +154,7 @@ void sub_000DE540(void)
 }
 uint32_t xbox_ContiguousAlloc(uint32_t size, uint32_t alignment)
 {
-    if (trade_footer_allocation && size == 64 && alignment == 16) return 0x3C000;
+    (void)size; (void)alignment;
     assert(!"unexpected options text allocation");
     return 0;
 }
@@ -202,13 +188,7 @@ void sub_000E53C0(void)
 }
 void sub_000D8730_gen(void)
 {
-    assert(g_ecx == feng);
-    if (backdrop_dispatch_package && MEM32(g_esp + 4) == backdrop_dispatch_package) {
-        assert(!MEM8(feng + 2));
-        g_esp += 8;
-        return;
-    }
-    assert(MEM32(g_esp + 4) == package);
+    assert(g_ecx == feng && MEM32(g_esp + 4) == package);
     assert(g_eax == 0x1234 && g_edx == 0x5678);
     assert(g_esi == 0x1111 && g_fp_top == 2 && g_fp_stack[2] == 42);
     if (!MEM32(package + 0x88)) { g_esp += 8; return; }
@@ -244,17 +224,13 @@ void sub_000D8B10_gen(void)
     if (stale_mouse_edge) MEM16(feng + 0x18) = MEM16(feng + 0x1A);
     /* Simulate pad polling/dialog code changing focus after hover. */
     if (steal_focus) MEM32(package + 0x80) = expected == yes ? no : yes;
-    const uint32_t packages[] = { backdrop_dispatch_package, package };
-    for (unsigned i = 0; i < 2; i++) {
-        if (!packages[i]) continue;
-        g_esp -= 8;
-        MEM32(g_esp) = 0x12345;
-        MEM32(g_esp + 4) = packages[i];
-        g_ecx = feng; g_eax = 0x1234; g_edx = 0x5678;
-        g_esi = 0x1111; g_fp_top = 2; g_fp_stack[2] = 42;
-        sub_000D8730();
-        assert(g_esp == entry);
-    }
+    g_esp -= 8;
+    MEM32(g_esp) = 0x12345;
+    MEM32(g_esp + 4) = package;
+    g_ecx = feng; g_eax = 0x1234; g_edx = 0x5678;
+    g_esi = 0x1111; g_fp_top = 2; g_fp_stack[2] = 42;
+    sub_000D8730();
+    assert(g_esp == entry);
     if (unscoped_hit) {
         /* A hit outside package dispatch must not borrow the old slot. */
         g_esp = entry - 16;
@@ -505,83 +481,6 @@ int main(void)
     assert(controller_selects == paint_actions + 1);
     tap(.3f, yes); /* third tap starts a fresh pair */
     assert(controller_selects == paint_actions + 1);
-    struct timespec inspect_paint = { .tv_nsec = 400000000 };
-    nanosleep(&inspect_paint, NULL); /* inspect the preview beyond the old 350 ms limit */
-    tap(.3f, yes);
-    assert(controller_selects == paint_actions + 2);
-    /* A material can reuse both the swatch record and its color data. It
-     * still needs a fresh preview before purchase, even on the same channel. */
-    tap(.3f, yes);
-    MEM32(screen + 0xB24)++;
-    tap(.3f, yes);
-    assert(controller_selects == paint_actions + 2);
-    tap(.3f, yes);
-    assert(controller_selects == paint_actions + 3);
-    int material_previews = palette_previews;
-    menu_touch_event(MENU_TOUCH_DOWN, .3f, .6f, 1280, 720); update(); update();
-    MEM32(screen + 0xB24)++; /* material changed between press and release */
-    menu_touch_event(MENU_TOUCH_UP, .3f, .6f, 1280, 720); update(); update();
-    assert(palette_previews == material_previews);
-    MEM32(screen + 0xB24) = 0;
-    /* The visible material arrows and trigger glyphs belong to ColorPicker,
-     * including the gap between each pair. They must send Pad_Button2/3,
-     * never Left/Right (which would change the selected swatch). */
-    const uint32_t material_left = 0x41000, material_right = 0x41100;
-    const uint32_t trigger_left = 0x41200, trigger_right = 0x41300;
-    MEM32(material_left + 0x10) = 0xDFB9B476; /* PrevMaterialArrow */
-    MEM32(material_right + 0x10) = 0xC31FB618; /* NextMaterialArrow */
-    MEM32(trigger_left + 0x10) = 0x5A418323; /* ColorCategoryLeftButton */
-    MEM32(trigger_right + 0x10) = 0x718751D6; /* ColorCategoryRightButton */
-    draw_bounds();
-    add_quad(material_left, 30, 50, 50, 70);
-    add_quad(trigger_left, 80, 50, 100, 70);
-    add_quad(material_right, 590, 50, 610, 70);
-    add_quad(trigger_right, 540, 50, 560, 70);
-    paint_actions = controller_selects;
-    material_previews = palette_previews;
-    float material_yaw;
-    memcpy(&material_yaw, (void *)XBOX_PTR(0x2C044), 4);
-    expected = material_left; expected_message = 0xC519BFC1;
-    menu_touch_event(MENU_TOUCH_DOWN, 40.0f/640, 60.0f/480, 1280, 720);
-    update(); update(); update();
-    assert(controller_selects == paint_actions); /* release-only, no held repeats */
-    menu_touch_event(MENU_TOUCH_UP, 40.0f/640, 60.0f/480, 1280, 720);
-    update(); update();
-    assert(controller_selects == paint_actions + 1);
-    tap_at(90.0f/640, 60.0f/480, material_left); /* trigger glyph */
-    tap_at(65.0f/640, 60.0f/480, material_left); /* gap */
-    expected_message = 0xC519BFC2;
-    tap_at(600.0f/640, 60.0f/480, material_right);
-    tap_at(550.0f/640, 60.0f/480, material_right);
-    tap_at(575.0f/640, 60.0f/480, material_right);
-    assert(controller_selects == paint_actions + 6 && palette_previews == material_previews);
-    /* A drag over the arrow cancels its action and never orbits the car. */
-    menu_touch_event(MENU_TOUCH_DOWN, 600.0f/640, 60.0f/480, 1280, 720);
-    update(); update();
-    menu_touch_event(MENU_TOUCH_UP, 630.0f/640, 60.0f/480, 1280, 720);
-    update(); update();
-    memcpy(&after, (void *)XBOX_PTR(0x2C044), 4);
-    assert(controller_selects == paint_actions + 6 && after == material_yaw);
-    menu_touch_event(MENU_TOUCH_DOWN, 600.0f/640, 60.0f/480, 1280, 720);
-    update(); update();
-    MEM32(screen + 0xB24)++;
-    menu_touch_event(MENU_TOUCH_UP, 600.0f/640, 60.0f/480, 1280, 720);
-    update(); update();
-    assert(controller_selects == paint_actions + 6); /* stale material arrow */
-    draw_bounds(); /* arrows absent from the current frame */
-    tap_at(600.0f/640, 60.0f/480, 0);
-    assert(controller_selects == paint_actions + 6);
-    MEM32(material_right + 0x1C) = 0x04000000;
-    add_quad(material_right, 590, 50, 610, 70);
-    tap_at(600.0f/640, 60.0f/480, 0);
-    assert(controller_selects == paint_actions + 6); /* disabled arrow */
-    draw_bounds();
-    add_quad(trigger_right, 540, 50, 560, 70);
-    tap_at(550.0f/640, 60.0f/480, trigger_right); /* glyph without arrow */
-    assert(controller_selects == paint_actions + 7);
-    MEM32(screen + 0xB24) = 0;
-    draw_bounds();
-    expected_message = 0x406415E3;
     /* Vinyl uses the same swatches and preview path for each color channel.
      * Explicit Accept forwards Select; it must never auto-accept a new channel
      * merely because its swatch address and color match the previous one. */
@@ -1071,184 +970,6 @@ int main(void)
         menu_touch_cancel(); update();
         carousel_layout = 0; draw_bounds();
     }
-    /* Car browsers must retain the shared gesture strip when the selected
-     * thumbnail has no rendered quad. Trade uses thumb/master_thumb, while
-     * QR and the garages use other templates. Visible arrows still anchor
-     * the strip, including the space below a smaller selected logo. */
-    const uint32_t car_browsers[] = { 0x1FC1AC, 0x1FC384, 0x1FB8F4, 0x1FBDB0 };
-    for (unsigned i = 0; i < sizeof(car_browsers) / sizeof(car_browsers[0]); i++) {
-        MEM32(screen) = car_browsers[i];
-        MEM32(screen + 0x48) = 0x1FF870;
-        uint32_t cursor = screen + (i == 2 ? 0x58 : 0x54);
-        MEM32(cursor) = 0x2E400;
-        MEM32(0x2E40C) = 0x39000; /* selected object is not drawn */
-        MEM32(package + 0x88) = 0;
-        MEM32(yes + 0x10) = 0x543398D3;
-        MEM32(no + 0x10) = 0xDB157AC6;
-        draw_mask = 0; draw_bounds();
-        add_quad(yes, 125, 300, 155, 332);
-        add_quad(no, 485, 300, 515, 332);
-        for (unsigned selected_drawn = 0; selected_drawn < 2; selected_drawn++) {
-            if (selected_drawn) add_quad(0x39000, 280, 25, 320, 65);
-            before_actions = controller_selects;
-            tap_at(.5f, .65f, yes); /* gap: never confirm the old selection */
-            assert(controller_selects == before_actions);
-            yaw = MEMF(0x2C044);
-            expected = selected_drawn ? 0x39000 : yes;
-            expected_message = 0xB5971BF1;
-            menu_touch_event(MENU_TOUCH_DOWN, .5f, .65f, 1280, 720); update(); update();
-            menu_touch_event(MENU_TOUCH_MOVE, .4f, .65f, 1280, 720); update();
-            assert(controller_selects == before_actions && MEMF(0x2C044) == yaw);
-            menu_touch_event(MENU_TOUCH_UP, .4f, .65f, 1280, 720); update(); update();
-            assert(controller_selects == before_actions + 1 && MEMF(0x2C044) == yaw);
-            expected_message = 0x9120409E;
-            menu_touch_event(MENU_TOUCH_DOWN, .4f, .65f, 1280, 720); update(); update();
-            menu_touch_event(MENU_TOUCH_UP, .5f, .65f, 1280, 720); update(); update();
-            assert(controller_selects == before_actions + 2);
-            /* Camera below the visible strip; crossing it freezes and
-             * re-entry reanchors, exactly as in the garage. */
-            menu_touch_event(MENU_TOUCH_DOWN, .5f, .8f, 1280, 720); update(); update();
-            menu_touch_event(MENU_TOUCH_MOVE, .52f, .8f, 1280, 720); update();
-            float orbit_yaw = MEMF(0x2C044), orbit_pitch = MEMF(0x2C040);
-            assert(fabsf(orbit_yaw - yaw - 3.6f) < .001f);
-            menu_touch_event(MENU_TOUCH_MOVE, .6f, .65f, 1280, 720); update();
-            assert(MEMF(0x2C044) == orbit_yaw && MEMF(0x2C040) == orbit_pitch);
-            menu_touch_event(MENU_TOUCH_MOVE, .6f, .8f, 1280, 720); update();
-            assert(MEMF(0x2C044) == orbit_yaw && MEMF(0x2C040) == orbit_pitch);
-            menu_touch_cancel(); update();
-        }
-        /* Without any rendered strip anchors, no old bounds may survive. */
-        draw_bounds();
-        before_actions = controller_selects;
-        yaw = MEMF(0x2C044);
-        menu_touch_event(MENU_TOUCH_DOWN, .5f, .65f, 1280, 720); update(); update();
-        menu_touch_event(MENU_TOUCH_MOVE, .52f, .65f, 1280, 720); update();
-        assert(fabsf(MEMF(0x2C044) - yaw - 3.6f) < .001f);
-        MEM32(screen) = 0x1FC078; /* transition cancels the held gesture */
-        menu_touch_event(MENU_TOUCH_UP, .4f, .65f, 1280, 720); update(); update();
-        assert(controller_selects == before_actions);
-    }
-    /* The trade caption alone also anchors the shared strip. It can be
-     * visible while the thumbnail and blinking arrows have no cached quad. */
-    MEM32(screen) = 0x1FBDB0;
-    MEM32(yes + 0x10) = 0xD6D32016;
-    draw_bounds(); add_quad(yes, 240, 290, 400, 312);
-    before_actions = controller_selects;
-    expected_message = 0x0C407210;
-    tap_at(.5f, .62f, yes);
-    assert(controller_selects == before_actions + 1);
-    expected_message = 0xB5971BF1;
-    expected = yes;
-    menu_touch_event(MENU_TOUCH_DOWN, .7f, .62f, 1280, 720); update(); update();
-    menu_touch_event(MENU_TOUCH_UP, .6f, .62f, 1280, 720); update(); update();
-    assert(controller_selects == before_actions + 2);
-    /* A browser that has not populated its cursor yet must not acquire
-     * gap swipes from captions alone (e.g. reward introduction panels). */
-    MEM32(screen + 0x54) = 0;
-    menu_touch_event(MENU_TOUCH_DOWN, .7f, .62f, 1280, 720); update(); update();
-    menu_touch_event(MENU_TOUCH_UP, .6f, .62f, 1280, 720); update(); update();
-    assert(controller_selects == before_actions + 2);
-    MEM32(screen + 0x54) = 0x2E400;
-    MEM32(0x2E40C) = no;
-    draw_mask = 3;
-    MEM32(package + 0x88) = 2;
-    /* The arrows come from a separately registered backdrop that can
-     * precede the trade selector. Only the selector receives the action. */
-    const uint32_t backdrop_reg = 0x37000, backdrop_screen = 0x36000, backdrop_package = 0x38000;
-    MEM32(0x2BCB9C) = backdrop_reg;
-    MEM32(backdrop_reg) = registry;
-    MEM32(backdrop_reg + 0x10) = backdrop_screen;
-    MEM32(backdrop_reg + 0x14) = backdrop_package;
-    MEM32(backdrop_screen) = 0x1FF82C;
-    MEM32(backdrop_package + 0x1C) = 1;
-    backdrop_dispatch_package = backdrop_package;
-    MEM32(screen) = 0x1FBDB0;
-    /* Observed on device: screen +0C is the FNG name. The live package
-     * comes from registry +14. Comparing it with +0C drops ALL car controls
-     * while the independent camera-orbit path continues to work. */
-    MEM32(screen + 0xC) = 0x1FACB8;
-    strcpy((char *)XBOX_PTR(0x1FACB8), "MU_UG_TradeCareerCar.fng");
-    MEM32(package + 0x88) = 0;
-    MEM32(yes + 0x10) = 0x543398D3;
-    MEM32(no + 0x10) = 0xDB157AC6;
-    draw_mask = 0; draw_bounds();
-    add_quad(yes, 125, 300, 155, 332);
-    add_quad(no, 485, 300, 515, 332);
-    before_actions = controller_selects;
-    expected_message = 0x9120409E; tap_at(140.0f / 640, .65f, yes);
-    expected_message = 0xB5971BF1; tap_at(500.0f / 640, .65f, no);
-    assert(controller_selects == before_actions + 2);
-
-    /* Same real package-name layout, zero selectable rows and foreground
-     * registration: gaps swipe without activating or rotating the car. */
-    tap_at(.5f, .65f, no);
-    assert(controller_selects == before_actions + 2);
-    yaw = MEMF(0x2C044);
-    expected = no;
-    menu_touch_event(MENU_TOUCH_DOWN, .5f, .65f, 1280, 720); update(); update();
-    menu_touch_event(MENU_TOUCH_MOVE, .4f, .65f, 1280, 720); update();
-    assert(controller_selects == before_actions + 2 && MEMF(0x2C044) == yaw);
-    menu_touch_event(MENU_TOUCH_UP, .4f, .65f, 1280, 720); update(); update();
-    assert(controller_selects == before_actions + 3 && MEMF(0x2C044) == yaw);
-    expected_message = 0x9120409E;
-    menu_touch_event(MENU_TOUCH_DOWN, .4f, .65f, 1280, 720); update(); update();
-    menu_touch_event(MENU_TOUCH_UP, .5f, .65f, 1280, 720); update(); update();
-    assert(controller_selects == before_actions + 4);
-    before_actions += 2;
-
-    /* The car name is rendered independently of the selected logo. */
-    draw_bounds();
-    MEM32(yes + 0x10) = 0xD6D32016;
-    add_quad(yes, 20, 290, 120, 312);
-    expected_message = 0x0C407210;
-    tap_at(.1f, .62f, yes);
-    assert(controller_selects == before_actions + 3);
-
-    /* NEXT_TAG uses the same text-object hash as other menu-bar captions.
-     * Its language key identifies Next, and the icon is a separate target. */
-    draw_bounds();
-    MEM32(yes + 0x18) = 2;
-    MEM32(yes + 0x10) = 0x5B9D88B9;
-    MEM32(yes + 0x5C) = 0x1A705339;
-    MEM32(no + 0x10) = 0x1A705339;
-    add_quad(yes, 490, 420, 590, 445);
-    add_quad(no, 460, 420, 490, 445);
-    tap_at(.85f, .90f, yes);
-    assert(controller_selects == before_actions + 4);
-    MEM32(screen) = 0x200208;
-    MEM32(0x2BE37C) = 1;
-    expected_message = 0x406415E3;
-    tap_at(.85f, .90f, yes);
-    MEM32(0x2BE37C) = 2;
-    tap_at(.74f, .90f, no);
-    assert(controller_selects == before_actions + 6);
-    MEM32(yes + 0x5C) = 0; /* same hash, different caption */
-    tap_at(.85f, .90f, yes);
-    assert(controller_selects == before_actions + 6);
-
-    MEM32(screen) = 0x1FBD4C;
-    MEM32(package + 0x88) = 2;
-    MEM32(yes + 0x10) = 0xB8A7C6CC;
-    MEM32(no + 0x10) = 0xB8A7C6CD;
-    draw_bounds();
-    add_quad(yes, 190, 270, 285, 300);
-    add_quad(no, 355, 270, 450, 300);
-    expected_message = 0x0C407210;
-    tap(.62f, no);
-    assert(controller_selects == before_actions + 7);
-    expected = yes;
-    menu_touch_event(MENU_TOUCH_DOWN, .37f, .60f, 1280, 720); update(); update();
-    assert(controller_selects == before_actions + 7);
-    menu_touch_event(MENU_TOUCH_UP, .58f, .60f, 1280, 720); update(); update();
-    assert(controller_selects == before_actions + 7);
-    tap(.37f, yes);
-    assert(controller_selects == before_actions + 8);
-    MEM32(yes + 0x18) = 0;
-    MEM32(0x2BE37C) = 0;
-    MEM32(0x2BCB9C) = registry;
-    backdrop_dispatch_package = 0;
-    draw_mask = 3;
-
     /* Magazine introduction and subsequent front/back confirmation captions
      * activate through the native controller even without interactive flags. */
     const uint32_t magazine_captions[] = {
@@ -1630,50 +1351,6 @@ int main(void)
     MEM32(package + 0x80) = yes;
     tap_at(90.0f / 640, 210.0f / 480, yes);
     assert(presses == before_actions + 1);
-    /* Sensor-only stats actions reuse the native off-canvas tags. Position
-     * follows the rendered last row; both actions remain release-only. */
-    MEM32(screen) = 0x200208;
-    MEM32(0x2BE37C) = 1;
-    MEM32(package + 0x40) = yes; MEM32(package + 0x44) = no;
-    MEM32(yes + 4) = no; MEM32(no + 4) = 0;
-    MEM32(yes + 0x10) = MEM32(no + 0x10) = 0x5B9D88B9;
-    MEM32(yes + 0x5C) = 0x1A705339; MEM32(no + 0x5C) = 0xA1D233EB;
-    MEM32(yes + 0x2C) = 0x3B000; MEM32(no + 0x2C) = 0x3B080;
-    MEM32(yes + 0x60) = 0x3B100; MEM32(no + 0x60) = 0x3B140;
-    MEMF(0x3B01C) = MEMF(0x3B09C) = -530;
-    MEMF(0x3B038) = MEMF(0x3B03C) = MEMF(0x3B0B8) = MEMF(0x3B0BC) = .5f;
-    MEM32(0x39000 + 0x10) = 0x9B460C1F;
-    draw_mask = 0; draw_bounds();
-    add_quad(0x39000, 100, 300, 150, 320);
-    trade_footer_allocation = 1;
-    feng_touch_frame_begin();
-    trade_footer_allocation = 0;
-    assert(MEMF(0x3B01C) == -80 && MEMF(0x3B09C) == 80);
-    assert(MEMF(0x3B020) == 128 && MEMF(0x3B0A0) == 128);
-    assert(MEMF(0x3B038) == 1 && MEMF(0x3B0B8) == 1);
-    assert(MEM32(yes + 0x60) == 0x3D000 && MEM16(0x3D000) == 'C');
-    assert(MEM32(no + 0x60) == 0x3D040 && MEM16(0x3D040) == 'C');
-    add_quad(yes, 190, 360, 290, 380); add_quad(no, 360, 360, 440, 380);
-    before_actions = controller_selects;
-    expected_message = 0x406415E3;
-    tap_at(.37f, 370.0f / 480, yes);
-    assert(controller_selects == before_actions + 1);
-    expected_message = 0x911AB364;
-    tap_at(.62f, 370.0f / 480, no);
-    assert(controller_selects == before_actions + 2);
-    menu_touch_event(MENU_TOUCH_DOWN, .37f, 370.0f / 480, 1280, 720); update(); update();
-    menu_touch_event(MENU_TOUCH_UP, .62f, 370.0f / 480, 1280, 720); update(); update();
-    assert(controller_selects == before_actions + 2);
-    input_mode_set_controller_present(1);
-    feng_touch_frame_begin();
-    assert(MEMF(0x3B01C) == -530 && MEMF(0x3B09C) == -530);
-    /* Keep the engine-owned string; restoring a freed old +60 is unsafe.
-     * Removing custom-text mode makes the renderer use the original key. */
-    assert(MEM32(yes + 0x60) == 0x3D000 && MEM32(no + 0x60) == 0x3D040);
-    assert(!(MEM32(yes + 0x1C) & 2) && !(MEM32(no + 0x1C) & 2));
-    input_mode_set_controller_present(0);
-    MEM32(screen) = 0x1FC384; MEM32(0x2BE37C) = 0;
-    MEM32(package + 0x40) = MEM32(package + 0x44) = 0;
     /* Physical-controller mode restores touch captions and leaves native
      * drawing unchanged. Switch back only after the previous edits are gone. */
     MEM32(yes + 0x10) = 0xA87927BE;

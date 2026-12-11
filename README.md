@@ -52,11 +52,11 @@ sin emulador.
   principal y la app pulsa la combinación por ti (Ⓑ la cancela).
 - **Botón ☰ flotante** para jugar sin mando: se puede arrastrar y se esconde
   solo al conectar un mando.
-- Controles táctiles personalizables (tamaño, posición, opacidad, plantillas),
+- Controles táctiles personalizables (tamaño, posición, plantillas),
   vibración al tocarlos y vibración del juego en el teléfono.
 - Compatible con mandos; el menú rápido y el lanzador se manejan con ellos.
-- Renderizado Vulkan con panorámico adaptado a la pantalla, reflejos en los
-  coches, mipmaps, FXAA y FSR, y salida pre-rotada para gastar menos GPU.
+- Renderizado Vulkan con panorámico 16:9, reflejos en los coches, mipmaps,
+  FXAA y FSR.
 - Aviso claro si la carpeta tiene otra versión del juego (por ejemplo PAL).
 
 Detalles técnicos (en inglés) en [android/README.md](android/README.md).

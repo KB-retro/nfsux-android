@@ -35,8 +35,10 @@ final class TouchPresetController {
     boolean isPickingDocument() { return pickingDocument; }
 
     void show() {
-        new AlertDialog.Builder(activity).setTitle(R.string.touch_presets_title)
-                .setItems(R.array.touch_preset_actions, new DialogInterface.OnClickListener() {
+        new AlertDialog.Builder(activity).setTitle(R.string.presets_title)
+                .setItems(new String[] {activity.getString(R.string.presets_save_as),
+                        activity.getString(R.string.presets_load), activity.getString(R.string.presets_import),
+                        activity.getString(R.string.presets_export), activity.getString(R.string.action_delete)}, new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface dialog, int which) {
                         if (which == 0) askName(controls.getLayout());
                         else if (which == 1) choosePreset(false);
@@ -44,7 +46,7 @@ final class TouchPresetController {
                         else if (which == 3) pickDocument(true);
                         else choosePreset(true);
                     }
-                }).setNegativeButton(R.string.touch_presets_close, null).show();
+                }).setNegativeButton(R.string.action_close, null).show();
     }
 
     private void message(String text) {
@@ -59,10 +61,10 @@ final class TouchPresetController {
     private void askName(final TouchLayout layout) {
         EditText input = new EditText(activity);
         input.setSingleLine(true);
-        input.setHint(R.string.touch_preset_name_hint);
-        AlertDialog dialog = new AlertDialog.Builder(activity).setTitle(R.string.touch_preset_name)
-                .setView(input).setPositiveButton(R.string.touch_editor_save, null)
-                .setNegativeButton(R.string.touch_editor_cancel, null).create();
+        input.setHint(R.string.preset_name_hint);
+        AlertDialog dialog = new AlertDialog.Builder(activity).setTitle(R.string.preset_name_title)
+                .setView(input).setPositiveButton(R.string.action_save, null)
+                .setNegativeButton(R.string.action_cancel, null).create();
         dialog.setOnShowListener(new DialogInterface.OnShowListener() {
             @Override public void onShow(DialogInterface shown) {
                 dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(new android.view.View.OnClickListener() {
@@ -70,16 +72,16 @@ final class TouchPresetController {
                         try {
                             String name = TouchPresetStore.validateName(input.getText().toString());
                             if (store.exists(name)) {
-                                new AlertDialog.Builder(activity).setTitle(
-                                        activity.getString(R.string.touch_preset_overwrite_question, name))
-                                        .setPositiveButton(R.string.touch_preset_overwrite, new DialogInterface.OnClickListener() {
+                                new AlertDialog.Builder(activity).setTitle(activity.getString(R.string.preset_overwrite_title, name))
+                                        .setPositiveButton(R.string.preset_overwrite, new DialogInterface.OnClickListener() {
                                             @Override public void onClick(DialogInterface confirmation, int which) {
                                                 if (save(name, layout)) dialog.dismiss();
                                             }
-                                        }).setNegativeButton(R.string.touch_editor_cancel, null).show();
+                                        }).setNegativeButton(R.string.action_cancel, null).show();
                             } else if (save(name, layout)) dialog.dismiss();
                         } catch (IllegalArgumentException exception) {
-                            input.setError(activity.getString(R.string.touch_preset_invalid_name));
+                            input.setError(activity.getString(TouchPresetStore.NAME_LENGTH.equals(exception.getMessage())
+                                    ? R.string.preset_name_length : R.string.preset_name_characters));
                         }
                     }
                 });
@@ -91,10 +93,10 @@ final class TouchPresetController {
     private boolean save(String name, TouchLayout layout) {
         try {
             store.save(name, layout);
-            message(activity.getString(R.string.touch_preset_saved, name));
+            message(activity.getString(R.string.preset_saved, name));
             return true;
         } catch (IOException exception) {
-            error(R.string.touch_preset_save_failed, exception);
+            error(R.string.preset_save_failed, exception);
             return false;
         }
     }
@@ -104,30 +106,28 @@ final class TouchPresetController {
         try {
             names = store.list();
         } catch (IOException exception) {
-            error(R.string.touch_preset_list_failed, exception);
+            error(R.string.preset_list_failed, exception);
             return;
         }
-        if (names.isEmpty()) { message(activity.getString(R.string.touch_presets_empty)); return; }
-        new AlertDialog.Builder(activity).setTitle(deleting
-                ? R.string.touch_preset_delete_title : R.string.touch_preset_load_title)
+        if (names.isEmpty()) { message(activity.getString(R.string.preset_none)); return; }
+        new AlertDialog.Builder(activity).setTitle(deleting ? R.string.preset_delete_title : R.string.preset_load_title)
                 .setItems(names.toArray(new String[0]), new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface dialog, int which) {
                         String name = names.get(which);
                         if (deleting) {
-                            new AlertDialog.Builder(activity).setTitle(
-                                    activity.getString(R.string.touch_preset_delete_question, name))
-                                    .setPositiveButton(R.string.touch_preset_delete, new DialogInterface.OnClickListener() {
+                            new AlertDialog.Builder(activity).setTitle(activity.getString(R.string.preset_delete_confirm, name))
+                                    .setPositiveButton(R.string.action_delete, new DialogInterface.OnClickListener() {
                                         @Override public void onClick(DialogInterface confirmation, int button) {
                                             try { store.delete(name); }
-                                            catch (IOException exception) { error(R.string.touch_preset_delete_failed, exception); }
+                                            catch (IOException exception) { error(R.string.preset_delete_failed, exception); }
                                         }
-                                    }).setNegativeButton(R.string.touch_editor_cancel, null).show();
+                                    }).setNegativeButton(R.string.action_cancel, null).show();
                         } else {
                             try { apply(store.load(name)); }
-                            catch (IOException exception) { error(R.string.touch_preset_load_failed, exception); }
+                            catch (IOException exception) { error(R.string.preset_corrupt, exception); }
                         }
                     }
-                }).setNegativeButton(R.string.touch_editor_cancel, null).show();
+                }).setNegativeButton(R.string.action_cancel, null).show();
     }
 
     private void pickDocument(boolean exporting) {
@@ -144,7 +144,7 @@ final class TouchPresetController {
         } catch (ActivityNotFoundException exception) {
             pickingDocument = false;
             exportLayout = null;
-            error(R.string.touch_preset_picker_unavailable, exception);
+            error(R.string.preset_picker_unavailable, exception);
         }
     }
 
@@ -170,18 +170,16 @@ final class TouchPresetController {
                     if (output == null) throw new IOException("Cannot write document");
                     snapshot.write(output);
                 }
-                message(activity.getString(R.string.touch_preset_exported));
+                message(activity.getString(R.string.preset_exported));
             }
         } catch (IOException | SecurityException exception) {
-            error(request == IMPORT ? R.string.touch_preset_import_failed
-                    : R.string.touch_preset_export_failed, exception);
+            error(request == IMPORT ? R.string.preset_import_failed : R.string.preset_export_failed, exception);
         }
         return true;
     }
 
-    private void error(int messageResource, Exception exception) {
-        String text = activity.getString(messageResource);
-        android.util.Log.w("TouchPresets", text, exception);
-        message(text);
+    private void error(int text, Exception exception) {
+        android.util.Log.w("TouchPresets", activity.getString(text), exception);
+        message(activity.getString(text));
     }
 }
