@@ -45,11 +45,10 @@ sin emulador.
 
 - **Menú rápido** (botón ☰ en pantalla, Atrás o Select + Start): pausa la
   carrera, y desde él cambias gráficos, FSR, volumen, contador de FPS,
-  vibración y controles táctiles al momento. También hace **capturas de
-  pantalla**, muestra batería, hora y temperatura, y vuelve al lanzador o sale.
-- **Trucos** del juego original: todas las pistas, física de drift, mejoras de
-  rendimiento y visuales, y coches (Skyline, Supra, RSX, 350Z… y los de Rob
-  Zombie, Mystikal, Petey Pablo y Lost Prophets). Eliges uno en el menú
+  vibración y controles táctiles al momento. También muestra batería, hora y
+  temperatura, y vuelve al lanzador o sale.
+- **Trucos** del juego original: todas las pistas, todas las mejoras y coches,
+  física de drift y piezas de rendimiento y visuales. Eliges uno en el menú
   principal y la app pulsa la combinación por ti (Ⓑ la cancela).
 - **Botón ☰ flotante** para jugar sin mando: se puede arrastrar y se esconde
   solo al conectar un mando.

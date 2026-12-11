@@ -137,15 +137,6 @@ final class QuickMenuDialog {
                         new Runnable() { @Override public void run() { activity.openLauncher(); } });
             }
         });
-        tile(tiles, "📷", t("Captura", "Screenshot"), new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                dialog.dismiss();
-                // after the menu has left the screen
-                activity.getWindow().getDecorView().postDelayed(new Runnable() {
-                    @Override public void run() { activity.takeScreenshot(); }
-                }, 350);
-            }
-        });
         tile(tiles, "🎲", t("Trucos", "Cheats"), new View.OnClickListener() {
             @Override public void onClick(View v) {
                 Trucos.mostrar(activity, new Runnable() { @Override public void run() { close(); } });
@@ -176,8 +167,8 @@ final class QuickMenuDialog {
         addRows();
 
         noAndroidFocus(panel);
-        TextView help = Estilo.texto(activity, t("Ⓐ elegir · ◀ ▶ cambiar · Ⓑ volver al juego",
-                "Ⓐ select · ◀ ▶ change · Ⓑ back to the game"), 12, Estilo.TENUE, false);
+        TextView help = Estilo.texto(activity, t("Ⓐ elegir · ◀ ▶ cambiar · L1 R1 botones de arriba · Ⓑ volver al juego",
+                "Ⓐ select · ◀ ▶ change · L1 R1 top buttons · Ⓑ back to the game"), 12, Estilo.TENUE, false);
         help.setPadding(dp(4), dp(8), 0, 0);
         panel.addView(help);
 
@@ -304,6 +295,15 @@ final class QuickMenuDialog {
             if (marked == null) mark(0, 0);
             else if (Estilo.esSelector(marked)) Estilo.pasar(marked, 1);
             else marked.performClick();
+            return true;
+        }
+        // L1 / R1: along the buttons at the top, from anywhere in the menu.
+        if (k == android.view.KeyEvent.KEYCODE_BUTTON_L1 || k == android.view.KeyEvent.KEYCODE_BUTTON_R1) {
+            if (down) {
+                int step = k == android.view.KeyEvent.KEYCODE_BUTTON_R1 ? 1 : -1;
+                if (selRow != 0) mark(0, selRow < 0 ? 0 : selCol);
+                else mark(0, Math.max(0, Math.min(grid.get(0).size() - 1, selCol + step)));
+            }
             return true;
         }
         if (k == android.view.KeyEvent.KEYCODE_BUTTON_B || k == android.view.KeyEvent.KEYCODE_BACK) {

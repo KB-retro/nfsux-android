@@ -54,15 +54,21 @@ final class Trucos {
 
 
     static void mostrar(final GameActivity a, final Runnable cerrarMenu) {
-        final String[] nombres = new String[CODIGOS.length + 2];
-        nombres[0] = Estilo.t(a, "⭐ Desbloquear todas las pistas", "⭐ Unlock every track");
-        nombres[1] = Estilo.t(a, "⭐ Todas las mejoras y coches (≈ 40 s)", "⭐ Every upgrade and car (≈ 40 s)");
-        for (int i = 0; i < CODIGOS.length; i++) nombres[i + 2] = Estilo.t(a, CODIGOS[i][0], CODIGOS[i][1]);
+        // Shown: every track, every upgrade and car, and the four single upgrades
+        // (the single tracks and cars stay inside the two «every» entries).
+        final String[] nombres = {
+            Estilo.t(a, "⭐ Desbloquear todas las pistas", "⭐ Unlock every track"),
+            Estilo.t(a, "⭐ Todas las mejoras y coches (≈ 35 s)", "⭐ Every upgrade and car (≈ 35 s)"),
+            Estilo.t(a, CODIGOS[4][0], CODIGOS[4][1]),
+            Estilo.t(a, CODIGOS[5][0], CODIGOS[5][1]),
+            Estilo.t(a, CODIGOS[6][0], CODIGOS[6][1]),
+            Estilo.t(a, CODIGOS[7][0], CODIGOS[7][1]),
+        };
         new AlertDialog.Builder(a)
                 .setTitle(Estilo.t(a, "🎲 Trucos (úsalos en el menú principal)", "🎲 Cheats (use them on the main menu)"))
                 .setItems(nombres, new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface d, int which) {
-                        String code = which == 0 ? varios(0, 4) : which == 1 ? varios(4, CODIGOS.length) : CODIGOS[which - 2][2];
+                        String code = which == 0 ? varios(0, 4) : which == 1 ? varios(5, CODIGOS.length) : CODIGOS[which + 2][2];
                         cerrarMenu.run();
                         int n = 0;
                         try {

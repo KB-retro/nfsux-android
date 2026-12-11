@@ -473,17 +473,6 @@ public final class LauncherActivity extends Activity {
                 save();
             }
         });
-        String fit = settings.env.get("RECOMP_ADAPTIVE_WIDESCREEN");
-        choice(screen, t("Ajuste del panorámico", "Widescreen fit"), new String[] {
-                t("Toda la pantalla (se adapta al móvil)", "Whole screen (fits the phone)"),
-                t("16:9 con franjas a los lados", "16:9 with bars at the sides") },
-                fit != null && fit.startsWith("0") ? 1 : 0, new Estilo.Cambio() {
-            @Override public void al(int i) {
-                if (i == 0) settings.env.remove("RECOMP_ADAPTIVE_WIDESCREEN");
-                else settings.env.put("RECOMP_ADAPTIVE_WIDESCREEN", "0");
-                save();
-            }
-        });
         note(screen, t("Panorámico ocupa toda la pantalla del móvil, sea 16:9 o más alargada. Automático elige "
                 + "clásico 4:3 en pantallas casi cuadradas.", "Widescreen fills the whole phone screen, 16:9 or longer. "
                 + "Automatic picks classic 4:3 on near-square screens."));
