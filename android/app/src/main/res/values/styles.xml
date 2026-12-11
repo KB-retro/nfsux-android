@@ -9,4 +9,10 @@
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
     </style>
+
+    <!-- In-game quick menu: full screen over the game, no Android focus highlight either. -->
+    <style name="MenuRapido" parent="@android:style/Theme.Material.NoActionBar.Fullscreen">
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+        <item name="android:defaultFocusHighlightEnabled">false</item>
+    </style>
 </resources>

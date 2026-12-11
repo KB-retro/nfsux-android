@@ -42,15 +42,17 @@ final class QuickMenuDialog {
     private final Dialog dialog;
     private LinearLayout rows;
     private View firstFocus;
-    private boolean restartSettingChanged;
+    private boolean restartSettingChanged, withController;
 
     private QuickMenuDialog(GameActivity activity) {
         this.activity = activity;
-        dialog = new Dialog(activity, android.R.style.Theme_Material_NoActionBar_Fullscreen);
+        dialog = new Dialog(activity, R.style.MenuRapido);
     }
 
-    static Dialog show(GameActivity activity) {
+    /** withController: opened from a controller (or one is connected), so the selection shows at once. */
+    static Dialog show(GameActivity activity, boolean withController) {
         QuickMenuDialog menu = new QuickMenuDialog(activity);
+        menu.withController = withController;
         menu.build();
         return menu.dialog;
     }
@@ -170,7 +172,9 @@ final class QuickMenuDialog {
         panel.setAlpha(0f);
         panel.setScaleX(0.96f); panel.setScaleY(0.96f);
         panel.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(160).start();
-        firstFocus.requestFocus();
+        // Touch mode ignores requestFocus(): with a controller, leave it so the halo is there from the start
+        // (before, Android's own whitish highlight showed until the first move).
+        if (withController) Estilo.enfocar(firstFocus);
     }
 
     private Button tile(LinearLayout parent, String icon, String name, View.OnClickListener l) {
@@ -192,6 +196,32 @@ final class QuickMenuDialog {
             @Override public void set(int value) {
                 LauncherSettings.setShowFps(activity, value == 1);
                 activity.setFpsOverlayVisible(value == 1);
+            }
+        }, null);
+        addRow(t("Botón de menú en pantalla", "On-screen menu button"), new Row() {
+            @Override public String[] values() { return QuickMenuDialog.menuButtonNames(activity); }
+            @Override public int get() { return LauncherSettings.menuButton(activity); }
+            @Override public void set(int value) {
+                LauncherSettings.setMenuButton(activity, value);
+                activity.updateMenuButton();
+            }
+        }, null);
+        addRow(t("Vibración al tocar", "Vibration on touch"), new Row() {
+            @Override public String[] values() { return Estilo.nivelesVibracion(activity); }
+            @Override public int get() { return LauncherSettings.touchVibration(activity); }
+            @Override public void set(int value) {
+                LauncherSettings.setTouchVibration(activity, value);
+                activity.applyVibration();
+                Estilo.vibrar(activity, value, 18);
+            }
+        }, null);
+        addRow(t("Vibración del juego", "Game vibration"), new Row() {
+            @Override public String[] values() { return Estilo.nivelesVibracion(activity); }
+            @Override public int get() { return LauncherSettings.gameVibration(activity); }
+            @Override public void set(int value) {
+                LauncherSettings.setGameVibration(activity, value);
+                activity.applyVibration();
+                Estilo.vibrar(activity, value, 60);
             }
         }, null);
         final LauncherSettings settings = new LauncherSettings(activity);
@@ -258,6 +288,11 @@ final class QuickMenuDialog {
             @Override public int get() { return GameActivity.nativeTouchWithController() ? 1 : 0; }
             @Override public void set(int value) { GameActivity.nativeSetTouchWithController(value == 1); }
         }, gear);
+    }
+
+    static String[] menuButtonNames(android.content.Context c) {
+        return new String[] { Estilo.t(c, "Automático (sin mando)", "Automatic (no controller)"),
+                Estilo.t(c, "Siempre", "Always"), Estilo.t(c, "Nunca", "Never") };
     }
 
     private static int language(LauncherSettings settings) {

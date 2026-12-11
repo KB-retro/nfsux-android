@@ -39,21 +39,50 @@ final class LauncherSettings {
         directory = external != null ? external : context.getFilesDir();
     }
 
-    static boolean autoStart(Context context) {
-        return context.getSharedPreferences("game", Context.MODE_PRIVATE).getBoolean("auto_start", false);
+    /**
+     * The "game" preferences. The launcher and the game run in two processes (main and «:game»)
+     * that both change them; MODE_MULTI_PROCESS re-reads the file when the other one wrote it,
+     * so neither works on (and writes back) a stale copy.
+     */
+    @SuppressWarnings("deprecation")
+    static android.content.SharedPreferences prefs(Context context) {
+        return context.getSharedPreferences("game", Context.MODE_PRIVATE | Context.MODE_MULTI_PROCESS);
     }
+
+    static boolean autoStart(Context context) { return prefs(context).getBoolean("auto_start", false); }
 
     static void setAutoStart(Context context, boolean value) {
-        context.getSharedPreferences("game", Context.MODE_PRIVATE).edit().putBoolean("auto_start", value).commit();
+        prefs(context).edit().putBoolean("auto_start", value).commit();
     }
 
-    static boolean showFps(Context context) {
-        return context.getSharedPreferences("game", Context.MODE_PRIVATE).getBoolean("show_fps", false);
-    }
+    static boolean showFps(Context context) { return prefs(context).getBoolean("show_fps", false); }
 
     static void setShowFps(Context context, boolean value) {
-        context.getSharedPreferences("game", Context.MODE_PRIVATE).edit().putBoolean("show_fps", value).commit();
+        prefs(context).edit().putBoolean("show_fps", value).commit();
     }
+
+    /** On-screen quick-menu button: 0 automatic (only without a controller), 1 always, 2 never. */
+    static int menuButton(Context context) { return clamp(prefs(context).getInt("menu_button", 0), 3); }
+
+    static void setMenuButton(Context context, int value) {
+        prefs(context).edit().putInt("menu_button", value).commit();
+    }
+
+    /** Phone vibration when a touch control is pressed: 0 off, 1 soft, 2 medium, 3 strong. */
+    static int touchVibration(Context context) { return clamp(prefs(context).getInt("touch_vibration", 0), 4); }
+
+    static void setTouchVibration(Context context, int value) {
+        prefs(context).edit().putInt("touch_vibration", value).commit();
+    }
+
+    /** Game rumble on the phone (touch play): 0 off, 1 soft, 2 normal, 3 strong. */
+    static int gameVibration(Context context) { return clamp(prefs(context).getInt("game_vibration", 2), 4); }
+
+    static void setGameVibration(Context context, int value) {
+        prefs(context).edit().putInt("game_vibration", value).commit();
+    }
+
+    private static int clamp(int value, int count) { return Math.max(0, Math.min(count - 1, value)); }
 
     LauncherSettings load() throws IOException {
         read(new File(directory, OPTIONS_FILE), options);

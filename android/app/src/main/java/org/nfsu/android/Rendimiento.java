@@ -71,11 +71,11 @@ final class Rendimiento {
     }
 
     static boolean sostenido(Context c) {
-        return c.getSharedPreferences("game", Context.MODE_PRIVATE).getBoolean("sustained", false);
+        return LauncherSettings.prefs(c).getBoolean("sustained", false);
     }
 
     static void setSostenido(Context c, boolean on) {
-        c.getSharedPreferences("game", Context.MODE_PRIVATE).edit().putBoolean("sustained", on).commit();
+        LauncherSettings.prefs(c).edit().putBoolean("sustained", on).commit();
     }
 
     static boolean sostenidoDisponible(Context c) {

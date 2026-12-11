@@ -210,7 +210,7 @@ final class RaceControlsView extends View {
         screenHold.cancel();
         nativeSetHold(false);
         pointers.clear();
-        held = 0;
+        held = lastHeld = 0;
         nativeCancel();
         invalidate();
     }
@@ -332,6 +332,11 @@ final class RaceControlsView extends View {
         return true;
     }
 
+    private int vibration, lastHeld;
+
+    /** Buzz on each touch control press: 0 off .. 3 strong. */
+    void setVibration(int level) { vibration = level; }
+
     @Override public boolean onTouchEvent(MotionEvent event) {
         if (editing) {
             boolean accepted = editTouch(event);
@@ -389,6 +394,8 @@ final class RaceControlsView extends View {
             int button = pointers.valueAt(i);
             if (button >= 0) held |= 1 << button;
         }
+        if ((held & ~lastHeld) != 0) Estilo.vibrar(getContext(), vibration, 14);  // a control newly pressed
+        lastHeld = held;
         nativeSetButtons(held);
         traceInput(event, true);
         invalidate();

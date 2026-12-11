@@ -93,7 +93,7 @@ public final class LauncherActivity extends Activity {
             Log.w("NFSU", "Cannot read settings", exception);
         }
         build();
-        String tree = getSharedPreferences("game", MODE_PRIVATE).getString("tree", null);
+        String tree = LauncherSettings.prefs(this).getString("tree", null);
         if (tree != null) checkFolder(Uri.parse(tree), false);
         else showNoFolder(t("Elige la carpeta del juego de Xbox extraído (con default.xbe, CARS y TRACKS) para empezar.",
                 "Choose the extracted Xbox game folder (with default.xbe, CARS and TRACKS) to start."));
@@ -226,12 +226,12 @@ public final class LauncherActivity extends Activity {
                 .setTitle(t("Ayuda", "Help"))
                 .setMessage(t("Necesitas tu propia copia de Need for Speed: Underground de Xbox (versión norteamericana, NTSC-U), "
                         + "extraída en una carpeta con default.xbe, CARS y TRACKS. Pulsa «Carpeta» y elígela.\n\n"
-                        + "Durante la partida: el botón Atrás, el gesto de volver o Select + Start abren el menú rápido "
+                        + "Durante la partida: el botón redondo ☰ de la pantalla, el botón Atrás, el gesto de volver o Select + Start abren el menú rápido "
                         + "(opciones gráficas, controles táctiles, reiniciar o salir).\n\n"
                         + "Las opciones de esta pantalla se guardan al momento y se aplican al iniciar el juego.",
                         "You need your own copy of the Xbox Need for Speed: Underground (North American, NTSC-U), "
                         + "extracted to a folder with default.xbe, CARS and TRACKS. Press «Folder» and choose it.\n\n"
-                        + "While playing: Back, the back gesture or Select + Start open the quick menu "
+                        + "While playing: the round ☰ button on screen, Back, the back gesture or Select + Start open the quick menu "
                         + "(picture options, touch controls, restart or exit).\n\n"
                         + "The options here are saved at once and apply when the game starts."))
                 .setPositiveButton("OK", null)
@@ -485,6 +485,29 @@ public final class LauncherActivity extends Activity {
                 save();
             }
         });
+        LinearLayout controls = section(t("Controles", "Controls"));
+        choice(controls, t("Botón de menú en pantalla", "On-screen menu button"), QuickMenuDialog.menuButtonNames(this),
+                LauncherSettings.menuButton(this), new Estilo.Cambio() {
+            @Override public void al(int i) { LauncherSettings.setMenuButton(LauncherActivity.this, i); }
+        });
+        note(controls, t("Un botón redondo ☰ para abrir el menú rápido sin mando. Arrástralo para moverlo.",
+                "A round ☰ button to open the quick menu without a controller. Drag it to move it."));
+        choice(controls, t("Vibración al tocar los controles", "Vibration on the touch controls"),
+                Estilo.nivelesVibracion(this), LauncherSettings.touchVibration(this), new Estilo.Cambio() {
+            @Override public void al(int i) {
+                LauncherSettings.setTouchVibration(LauncherActivity.this, i);
+                Estilo.vibrar(LauncherActivity.this, i, 18);
+            }
+        });
+        choice(controls, t("Vibración del juego (golpes, motor)", "Game vibration (crashes, engine)"),
+                Estilo.nivelesVibracion(this), LauncherSettings.gameVibration(this), new Estilo.Cambio() {
+            @Override public void al(int i) {
+                LauncherSettings.setGameVibration(LauncherActivity.this, i);
+                Estilo.vibrar(LauncherActivity.this, i, 60);
+            }
+        });
+        note(controls, t("La vibración del juego se nota en el teléfono cuando juegas sin mando (con mando vibra el mando).",
+                "Game vibration is felt on the phone when you play without a controller (a controller rumbles itself)."));
         LinearLayout start = section(t("Inicio", "Start"));
         check(start, t("Iniciar el juego automáticamente", "Start the game automatically"),
                 LauncherSettings.autoStart(this), new Estilo.Cambio() {
@@ -688,6 +711,9 @@ public final class LauncherActivity extends Activity {
             settings.env.remove("RECOMP_AUDIO_VOLUME");
             LauncherSettings.setShowFps(this, false);
             LauncherSettings.setAutoStart(this, false);
+            LauncherSettings.setMenuButton(this, 0);
+            LauncherSettings.setTouchVibration(this, 0);
+            LauncherSettings.setGameVibration(this, 2);
         } else if (tab == 1) {
             Rendimiento.aplicarPerfil(settings, 1);
             settings.options.put("fsr_sharpness", "1");
@@ -744,7 +770,7 @@ public final class LauncherActivity extends Activity {
                         getContentResolver().takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION);
                     SafAccess.configure(getContentResolver(), tree);
                     SafAccess.validate();
-                    if (persistSelection && !getSharedPreferences("game", MODE_PRIVATE).edit()
+                    if (persistSelection && !LauncherSettings.prefs(LauncherActivity.this).edit()
                             .putString("tree", tree.toString()).commit())
                         throw new IOException("Could not persist the selected folder");
                 } catch (SafAccess.OtherReleaseException exception) {
@@ -913,9 +939,12 @@ public final class LauncherActivity extends Activity {
         return c.isEmpty() ? tabs.getChildAt(tab) : c.get(0);
     }
 
+    /** Last input came from a controller: focus moves leave touch mode so the halo shows. */
+    private boolean controller = Estilo.hayMando();
+
     private void focus(final View v) {
         if (v == null) return;
-        v.requestFocus();
+        if (controller) Estilo.enfocar(v); else v.requestFocus();
         if (inside(v, options)) {
             optionsScroll.post(new Runnable() {
                 @Override public void run() {
@@ -1009,7 +1038,10 @@ public final class LauncherActivity extends Activity {
     }
 
     @Override public boolean dispatchTouchEvent(MotionEvent e) {
-        if (e.getActionMasked() == MotionEvent.ACTION_DOWN && cancelAutoStart()) return true;
+        if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            controller = false;
+            if (cancelAutoStart()) return true;
+        }
         return super.dispatchTouchEvent(e);
     }
 
@@ -1017,6 +1049,8 @@ public final class LauncherActivity extends Activity {
         int k = e.getKeyCode();
         boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
         if (down && cancelAutoStart()) return true;
+        if (down && (e.isFromSource(InputDevice.SOURCE_GAMEPAD) || e.isFromSource(InputDevice.SOURCE_JOYSTICK)
+                || e.isFromSource(InputDevice.SOURCE_DPAD))) controller = true;
         int d = direction(k);
         if (d != 0) { if (down) navigate(d); return true; }
         if (k == KeyEvent.KEYCODE_BUTTON_L1 || k == KeyEvent.KEYCODE_BUTTON_R1) {
@@ -1025,6 +1059,15 @@ public final class LauncherActivity extends Activity {
             return true;
         }
         if (k == KeyEvent.KEYCODE_BUTTON_A || k == KeyEvent.KEYCODE_BUTTON_START) {
+            // Nothing selected yet (the screen was touched last): the first press only selects.
+            if (getCurrentFocus() == null || getCurrentFocus().isInTouchMode()) {
+                if (down && e.getRepeatCount() == 0) {
+                    controller = true;
+                    View f = getCurrentFocus();
+                    focus(f != null ? f : panelOpen() ? tabs.getChildAt(tab) : play);
+                }
+                return true;
+            }
             e = new KeyEvent(e.getDownTime(), e.getEventTime(), e.getAction(), KeyEvent.KEYCODE_DPAD_CENTER,
                     e.getRepeatCount(), e.getMetaState(), e.getDeviceId(), e.getScanCode(), e.getFlags(),
                     InputDevice.SOURCE_DPAD);
@@ -1051,6 +1094,7 @@ public final class LauncherActivity extends Activity {
 
     @Override public boolean dispatchGenericMotionEvent(MotionEvent ev) {
         if (!ev.isFromSource(InputDevice.SOURCE_JOYSTICK)) return super.dispatchGenericMotionEvent(ev);
+        controller = true;
         float x = ev.getAxisValue(MotionEvent.AXIS_HAT_X), y = ev.getAxisValue(MotionEvent.AXIS_HAT_Y);
         if (Math.abs(x) < 0.5f && Math.abs(y) < 0.5f) {
             x = ev.getAxisValue(MotionEvent.AXIS_X);

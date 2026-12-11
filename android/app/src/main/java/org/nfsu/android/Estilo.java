@@ -95,11 +95,16 @@ final class Estilo {
         return b;
     }
 
-    /** Controller selection: a soft outer glow and a bright border drawn over the view. */
+    /** Original backgrounds of the buttons that are showing the selection in theirs. */
+    private static final java.util.WeakHashMap<View, android.graphics.drawable.Drawable> ORIGINAL =
+            new java.util.WeakHashMap<>();
+
+    /** Controller selection: a soft outer glow and a bright border. Buttons get it in their
+     *  background (on some devices a Button's foreground is not drawn), other views as foreground. */
     static void foco(View v, float radio) {
         Context c = v.getContext();
         v.setFocusable(true);
-        v.setDefaultFocusHighlightEnabled(false);
+        v.setDefaultFocusHighlightEnabled(false);              // no Android whitish square, only our halo
         GradientDrawable halo = new GradientDrawable();
         halo.setCornerRadius(dp(c, radio + 2));
         halo.setStroke(dp(c, 5), Color.argb(90, 64, 200, 255));
@@ -113,9 +118,57 @@ final class Estilo {
         v.setOnFocusChangeListener(new View.OnFocusChangeListener() {
             @Override public void onFocusChange(View x, boolean f) {
                 if (previo != null) previo.onFocusChange(x, f);
-                x.setForeground(f ? marco : null);
+                if (!(x instanceof Button)) { x.setForeground(f ? marco : null); return; }
+                if (f && !ORIGINAL.containsKey(x)) {
+                    android.graphics.drawable.Drawable base = x.getBackground();
+                    ORIGINAL.put(x, base);
+                    x.setBackground(base == null ? marco
+                            : new LayerDrawable(new android.graphics.drawable.Drawable[] { base, marco }));
+                    x.animate().scaleX(1.04f).scaleY(1.04f).setDuration(90).start();
+                } else if (!f && ORIGINAL.containsKey(x)) {
+                    x.setBackground(ORIGINAL.remove(x));
+                    x.animate().scaleX(1f).scaleY(1f).setDuration(90).start();
+                }
             }
         });
+    }
+
+    /** Give v the focus for a controller: requestFocusFromTouch also leaves Android's touch mode,
+     *  in which a plain requestFocus() is ignored (nothing can hold the focus there). */
+    static boolean enfocar(View v) {
+        return v != null && (v.isInTouchMode() ? v.requestFocusFromTouch() : v.requestFocus());
+    }
+
+    /** A real controller (with A/B buttons) is connected; handhelds' built-in pads count too. */
+    static boolean hayMando() {
+        for (int id : android.view.InputDevice.getDeviceIds()) {
+            android.view.InputDevice d = android.view.InputDevice.getDevice(id);
+            if (d == null || d.isVirtual()) continue;
+            int s = d.getSources();
+            if ((s & android.view.InputDevice.SOURCE_GAMEPAD) != android.view.InputDevice.SOURCE_GAMEPAD
+                    && (s & android.view.InputDevice.SOURCE_JOYSTICK) != android.view.InputDevice.SOURCE_JOYSTICK) continue;
+            boolean[] k = d.hasKeys(KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_BUTTON_B);
+            if (k[0] || k[1]) return true;
+        }
+        return false;
+    }
+
+    /** A short buzz: level 0 off, 1 soft, 2 medium, 3 strong. */
+    static void vibrar(Context c, int nivel, int ms) {
+        if (nivel <= 0) return;
+        try {
+            android.os.Vibrator v = (android.os.Vibrator) c.getSystemService(Context.VIBRATOR_SERVICE);
+            if (v == null || !v.hasVibrator()) return;
+            int amp = nivel == 1 ? 70 : nivel == 2 ? 150 : 255;
+            v.vibrate(android.os.VibrationEffect.createOneShot(Math.max(8, ms + (nivel - 1) * 6),
+                    v.hasAmplitudeControl() ? amp : android.os.VibrationEffect.DEFAULT_AMPLITUDE));
+        } catch (RuntimeException ignored) { }
+    }
+
+    /** Names of the vibration levels. */
+    static String[] nivelesVibracion(Context c) {
+        return new String[] { t(c, "Desactivada", "Off"), t(c, "Suave", "Soft"), t(c, "Media", "Medium"),
+                t(c, "Fuerte", "Strong") };
     }
 
     /** «◀ value ▶»: the arrows (touch or left/right on a controller) step it, a tap or A

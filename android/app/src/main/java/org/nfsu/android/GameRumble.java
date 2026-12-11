@@ -10,6 +10,8 @@ final class GameRumble {
     private boolean active;
     private int requestedAmplitude;
     private int playingAmplitude;
+    /** Player's strength: 0 off, 1 soft, 2 normal, 3 strong. */
+    private int level = 2;
 
     GameRumble(Context context) {
         vibrator = (Vibrator) context.getSystemService(Context.VIBRATOR_SERVICE);
@@ -21,6 +23,11 @@ final class GameRumble {
         update();
     }
 
+    void setLevel(int value) {
+        level = value;
+        update();
+    }
+
     void setActive(boolean value) {
         active = value;
         update();
@@ -28,7 +35,8 @@ final class GameRumble {
 
     private void update() {
         if (vibrator == null || !vibrator.hasVibrator()) return;
-        int amplitude = active ? requestedAmplitude : 0;
+        int amplitude = active && level > 0 && requestedAmplitude > 0
+                ? Math.max(1, Math.min(255, requestedAmplitude * (level == 1 ? 1 : level == 2 ? 2 : 3) / 2)) : 0;
         if (amplitude != 0 && !vibrator.hasAmplitudeControl())
             amplitude = VibrationEffect.DEFAULT_AMPLITUDE;
         if (amplitude == playingAmplitude) return;

@@ -58,6 +58,12 @@ public final class GameActivity extends SDLActivity {
             quickMenu = null;
         }
         if (gameRumble != null) gameRumble.setActive(false);
+        if (controllerListener != null) {
+            android.hardware.input.InputManager input =
+                    (android.hardware.input.InputManager) getSystemService(INPUT_SERVICE);
+            if (input != null) input.unregisterInputDeviceListener(controllerListener);
+            controllerListener = null;
+        }
         super.onDestroy();
     }
 
@@ -217,6 +223,7 @@ public final class GameActivity extends SDLActivity {
                 android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
         params.addRule(android.widget.RelativeLayout.CENTER_HORIZONTAL);
         mLayout.addView(toolbar, params);
+        updateMenuButton();
     }
 
     private void addEditorButton(android.widget.LinearLayout parent, int text,
@@ -234,6 +241,7 @@ public final class GameActivity extends SDLActivity {
         touchPresets = null;
         raceControls.setSelectionChanged(null);
         raceControls.endEditing(save);
+        updateMenuButton();
     }
 
     @Override protected void onActivityResult(int request, int result, android.content.Intent data) {
@@ -250,17 +258,159 @@ public final class GameActivity extends SDLActivity {
     private android.app.Dialog quickMenu;
     private boolean selectHeld, startHeld;
 
-    private void showQuickMenu() {
+    private void showQuickMenu() { showQuickMenu(Estilo.hayMando()); }
+
+    private void showQuickMenu(boolean withController) {
         if (isFinishing() || isDestroyed() || (quickMenu != null && quickMenu.isShowing())) return;
         if (raceControls != null) raceControls.cancelInput();
         selectHeld = startHeld = false;
-        quickMenu = QuickMenuDialog.show(this);
+        quickMenu = QuickMenuDialog.show(this, withController);
+        updateMenuButton();
         quickMenu.setOnDismissListener(new android.content.DialogInterface.OnDismissListener() {
             @Override public void onDismiss(android.content.DialogInterface dialog) {
                 quickMenu = null;
+                updateMenuButton();
                 restoreFullscreen();
             }
         });
+    }
+
+    private static boolean fromController(android.view.KeyEvent event) {
+        return event.isFromSource(android.view.InputDevice.SOURCE_GAMEPAD)
+                || event.isFromSource(android.view.InputDevice.SOURCE_JOYSTICK);
+    }
+
+    // ---------------------------------------------------------------- on-screen quick-menu button
+    /** A small round button for touch-only play: opens the quick menu. Drag it to move it; the place is
+     *  remembered. Shown when no controller is connected (or always / never, as the player chose). */
+    private android.widget.TextView menuButton;
+    private android.hardware.input.InputManager.InputDeviceListener controllerListener;
+    private float buttonDownX, buttonDownY, buttonOffsetX, buttonOffsetY;
+    private boolean buttonDragged;
+
+    @android.annotation.SuppressLint("ClickableViewAccessibility")
+    private void createMenuButton() {
+        final int size = Estilo.dp(this, 44);
+        menuButton = new android.widget.TextView(this);
+        menuButton.setText("☰");
+        menuButton.setGravity(android.view.Gravity.CENTER);
+        menuButton.setTextColor(Estilo.TEXTO);
+        menuButton.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 20);
+        menuButton.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        menuButton.setIncludeFontPadding(false);
+        android.graphics.drawable.GradientDrawable round = new android.graphics.drawable.GradientDrawable();
+        round.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+        round.setColor(android.graphics.Color.argb(150, 8, 12, 22));
+        round.setStroke(Estilo.dp(this, 1.5f), android.graphics.Color.argb(200, 64, 200, 255));
+        menuButton.setBackground(round);
+        menuButton.setAlpha(0.65f);
+        menuButton.setContentDescription(Estilo.t(this, "Menú rápido", "Quick menu"));
+        menuButton.setVisibility(View.GONE);
+        menuButton.setOnTouchListener(new View.OnTouchListener() {
+            @Override public boolean onTouch(View v, android.view.MotionEvent e) {
+                switch (e.getActionMasked()) {
+                    case android.view.MotionEvent.ACTION_DOWN:
+                        buttonDownX = e.getRawX(); buttonDownY = e.getRawY();
+                        buttonOffsetX = v.getX() - buttonDownX; buttonOffsetY = v.getY() - buttonDownY;
+                        buttonDragged = false;
+                        v.setAlpha(1f);
+                        v.animate().scaleX(1.15f).scaleY(1.15f).setDuration(80).start();
+                        return true;
+                    case android.view.MotionEvent.ACTION_MOVE:
+                        if (!buttonDragged && Math.hypot(e.getRawX() - buttonDownX, e.getRawY() - buttonDownY)
+                                > Estilo.dp(GameActivity.this, 12)) buttonDragged = true;
+                        if (buttonDragged) placeMenuButton(e.getRawX() + buttonOffsetX, e.getRawY() + buttonOffsetY);
+                        return true;
+                    case android.view.MotionEvent.ACTION_UP:
+                    case android.view.MotionEvent.ACTION_CANCEL:
+                        v.animate().scaleX(1f).scaleY(1f).setDuration(80).start();
+                        v.setAlpha(0.65f);
+                        if (buttonDragged) {
+                            LauncherSettings.prefs(GameActivity.this).edit()
+                                    .putFloat("menu_button_x", v.getX() / Math.max(1, mLayout.getWidth() - size))
+                                    .putFloat("menu_button_y", v.getY() / Math.max(1, mLayout.getHeight() - size))
+                                    .apply();
+                            avoidFpsOverlay();
+                        } else if (e.getActionMasked() == android.view.MotionEvent.ACTION_UP) {
+                            Estilo.vibrar(GameActivity.this, LauncherSettings.touchVibration(GameActivity.this), 14);
+                            showQuickMenu(false);
+                        }
+                        return true;
+                    default:
+                        return false;
+                }
+            }
+        });
+        mLayout.addView(menuButton, new android.widget.RelativeLayout.LayoutParams(size, size));
+        // The layout changes size (rotation, split screen): keep the button inside.
+        mLayout.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            @Override public void onLayoutChange(View v, int l, int t, int r, int b, int ol, int ot, int or, int ob) {
+                if (r - l != or - ol || b - t != ob - ot) defaultMenuButtonPlace();
+            }
+        });
+        android.hardware.input.InputManager input = (android.hardware.input.InputManager) getSystemService(INPUT_SERVICE);
+        if (input != null) {
+            controllerListener = new android.hardware.input.InputManager.InputDeviceListener() {
+                @Override public void onInputDeviceAdded(int id) { updateMenuButton(); }
+                @Override public void onInputDeviceRemoved(int id) { updateMenuButton(); }
+                @Override public void onInputDeviceChanged(int id) { updateMenuButton(); }
+            };
+            input.registerInputDeviceListener(controllerListener, new android.os.Handler(android.os.Looper.getMainLooper()));
+        }
+    }
+
+    /** Inside the screen, clear of the camera cutout. */
+    private void placeMenuButton(float x, float y) {
+        int size = Estilo.dp(this, 44), m = Estilo.dp(this, 4);
+        int left = m, top = m, right = m, bottom = m;
+        WindowInsets insets = mLayout.getRootWindowInsets();
+        if (insets != null && insets.getDisplayCutout() != null) {
+            android.view.DisplayCutout c = insets.getDisplayCutout();
+            left += c.getSafeInsetLeft(); top += c.getSafeInsetTop();
+            right += c.getSafeInsetRight(); bottom += c.getSafeInsetBottom();
+        }
+        menuButton.setX(Math.max(left, Math.min(x, mLayout.getWidth() - right - size)));
+        menuButton.setY(Math.max(top, Math.min(y, mLayout.getHeight() - bottom - size)));
+    }
+
+    /** The place the player dragged it to, or the top right corner. */
+    private void defaultMenuButtonPlace() {
+        if (menuButton == null || mLayout.getWidth() == 0) return;
+        int size = Estilo.dp(this, 44);
+        float fx = LauncherSettings.prefs(this).getFloat("menu_button_x", -1f);
+        float fy = LauncherSettings.prefs(this).getFloat("menu_button_y", -1f);
+        if (fx >= 0 && fy >= 0) placeMenuButton(fx * (mLayout.getWidth() - size), fy * (mLayout.getHeight() - size));
+        else placeMenuButton(mLayout.getWidth() - size - Estilo.dp(this, 14), Estilo.dp(this, 10));
+        avoidFpsOverlay();
+    }
+
+    /** The FPS counter (top left) moves below the button when they would overlap. */
+    private void avoidFpsOverlay() {
+        if (fpsOverlay == null) return;
+        boolean overlap = menuButton != null && menuButton.getVisibility() == View.VISIBLE
+                && menuButton.getX() < Estilo.dp(this, 110) && menuButton.getY() < Estilo.dp(this, 36);
+        fpsOverlay.setTranslationY(overlap ? menuButton.getY() + menuButton.getHeight() : 0);
+    }
+
+    /** Shows or hides the button for the player's choice, the controllers and what is on screen. */
+    void updateMenuButton() {
+        if (menuButton == null) return;
+        int mode = LauncherSettings.menuButton(this);
+        boolean busy = editorToolbar != null || (quickMenu != null && quickMenu.isShowing());
+        boolean show = !busy && (mode == 1 || (mode == 0 && !Estilo.hayMando()));
+        menuButton.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (show) {
+            menuButton.bringToFront();
+            mLayout.post(new Runnable() { @Override public void run() { defaultMenuButtonPlace(); } });
+        } else {
+            avoidFpsOverlay();
+        }
+    }
+
+    /** Vibration levels from the launcher or the quick menu. */
+    void applyVibration() {
+        if (raceControls != null) raceControls.setVibration(LauncherSettings.touchVibration(this));
+        if (gameRumble != null) gameRumble.setLevel(LauncherSettings.gameVibration(this));
     }
 
     /** The quick menu's "Exit game": the system back behaviour this activity replaced. */
@@ -295,7 +445,8 @@ public final class GameActivity extends SDLActivity {
         // SDL takes it as a controller button, so open the quick menu here.
         int code = event.getKeyCode();
         if (code == android.view.KeyEvent.KEYCODE_BACK) {
-            if (event.getAction() == android.view.KeyEvent.ACTION_UP && !event.isCanceled()) showQuickMenu();
+            if (event.getAction() == android.view.KeyEvent.ACTION_UP && !event.isCanceled())
+                showQuickMenu(fromController(event) || Estilo.hayMando());
             return true;
         }
         // Controller: Select + Start together open the quick menu (Start still
@@ -306,7 +457,7 @@ public final class GameActivity extends SDLActivity {
             else startHeld = down;
             if (down && event.getRepeatCount() == 0 && selectHeld && startHeld) {
                 boolean handled = super.dispatchKeyEvent(event);
-                showQuickMenu();
+                showQuickMenu(true);
                 return handled;
             }
         }
@@ -360,6 +511,7 @@ public final class GameActivity extends SDLActivity {
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT,
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT));
         setFpsOverlayVisible(LauncherSettings.showFps(this));
+        createMenuButton();
         Rendimiento.aplicarSostenido(this);
         restoreFullscreen();
     }
@@ -379,6 +531,8 @@ public final class GameActivity extends SDLActivity {
                     android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
             fpsLastFrames = -1;
             fpsOverlay.post(fpsUpdate);
+            if (menuButton != null && menuButton.getVisibility() == View.VISIBLE) menuButton.bringToFront();
+            avoidFpsOverlay();
         } else if (!show && fpsOverlay != null) {
             fpsOverlay.removeCallbacks(fpsUpdate);
             mLayout.removeView(fpsOverlay);
@@ -390,7 +544,9 @@ public final class GameActivity extends SDLActivity {
     protected void onResume() {
         super.onResume();
         if (gameRumble == null) gameRumble = new GameRumble(this);
+        applyVibration();
         gameRumble.setActive(true);
+        updateMenuButton();
         if (raceControls != null) raceControls.resumeControls();
         if (fpsOverlay != null) {
             fpsLastFrames = -1;
@@ -477,7 +633,7 @@ public final class GameActivity extends SDLActivity {
     @Override
     protected String[] getArguments() {
         File root = gameDirectory();
-        String selected = getSharedPreferences("game", MODE_PRIVATE).getString("tree", null);
+        String selected = LauncherSettings.prefs(this).getString("tree", null);
         if (selected == null) throw new IllegalStateException("Папка игры не выбрана");
         chooseAspect();
         SafAccess.configure(getContentResolver(), Uri.parse(selected));
