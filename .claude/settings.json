@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(git add:*)",
+      "Bash(git commit:*)",
+      "Bash(git -c user.name=microbiops -c user.email=microbiops@gmail.com commit:*)",
+      "Bash(git push origin main)",
+      "Bash(git -c push.negotiate=true push origin main)",
+      "Bash(gh workflow run android.yml -R KB-retro/nfsux-android --ref main)"
+    ]
+  }
+}

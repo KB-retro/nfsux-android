@@ -99,6 +99,9 @@ final class QuickMenuDialog {
         TextView title = Estilo.texto(activity, t("🏁  Pausa", "🏁  Pause"), 21, Estilo.ACENTO, true);
         title.setShadowLayer(dp(4), 0, dp(1), Color.BLACK);
         head.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView status = Estilo.texto(activity, statusLine(), 13, Estilo.TENUE, true);
+        status.setPadding(0, 0, dp(12), 0);
+        head.addView(status);
         TextView x = Estilo.texto(activity, "✕", 16, Estilo.TEXTO, true);
         x.setGravity(Gravity.CENTER);
         GradientDrawable round = new GradientDrawable();
@@ -197,6 +200,19 @@ final class QuickMenuDialog {
         panel.setScaleX(0.96f); panel.setScaleY(0.96f);
         panel.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(160).start();
         if (withController) mark(0, 0);                       // the selection starts on «Continue»
+    }
+
+    /** «🔋 85 % · 21:34»: battery (⚡ while charging) and the time, for long sessions. */
+    private String statusLine() {
+        String time = android.text.format.DateFormat.getTimeFormat(activity).format(new java.util.Date());
+        android.content.Intent b = activity.registerReceiver(null,
+                new android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED));
+        if (b == null) return time;
+        int level = b.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1);
+        int scale = b.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100);
+        int plugged = b.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0);
+        if (level < 0 || scale <= 0) return time;
+        return (plugged != 0 ? "⚡ " : "🔋 ") + Math.round(level * 100f / scale) + " % · " + time;
     }
 
     /** Nothing in the menu takes Android's focus (no whitish highlight, no focus jumps). */

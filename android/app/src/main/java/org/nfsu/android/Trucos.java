@@ -44,9 +44,14 @@ final class Trucos {
                         cerrarMenu.run();
                         int n = 0;
                         try {
-                            n = GameActivity.nativeCheat(code, 700);
+                            n = GameActivity.nativeCheat(code, 900);
                         } catch (UnsatisfiedLinkError e) {
                             android.util.Log.w("NFSU", "cheats: " + e);
+                        }
+                        if (n < 0) {
+                            Toast.makeText(a, Estilo.t(a, "Los trucos solo se pueden meter en el menú principal, no en carrera.",
+                                    "Cheats can only be entered on the main menu, not in a race."), Toast.LENGTH_LONG).show();
+                            return;
                         }
                         Toast.makeText(a, n > 0
                                 ? Estilo.t(a, "Introduciendo el truco… no toques nada unos segundos.",

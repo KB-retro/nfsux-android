@@ -146,7 +146,9 @@ final class Estilo {
             android.graphics.drawable.Drawable base = ORIGINAL.get(x);
             x.setBackground(base == null ? marco
                     : new LayerDrawable(new android.graphics.drawable.Drawable[] { base, marco }));
-            x.animate().scaleX(1.04f).scaleY(1.04f).setDuration(90).start();
+            // Only small tiles grow: a wide button scaled up spills past its card and gets cut at the sides.
+            if (x.getWidth() > 0 && x.getWidth() < dp(x.getContext(), 130))
+                x.animate().scaleX(1.04f).scaleY(1.04f).setDuration(90).start();
         } else if (ORIGINAL.containsKey(x)) {
             x.setBackground(ORIGINAL.remove(x));
             x.animate().scaleX(1f).scaleY(1f).setDuration(90).start();

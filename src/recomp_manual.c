@@ -1090,6 +1090,7 @@ JNIEXPORT jint JNICALL Java_org_nfsu_android_GameActivity_nativeCheat(JNIEnv *en
 {
     (void)cls;
     if (!sequence) return 0;
+    if (MEM32(NFSU1_GAMEFLOW_STATE) != 3) return -1;      /* racing or loading: the menus read no codes */
     const char *text = (*env)->GetStringUTFChars(env, sequence, NULL);
     if (!text) return 0;
     int count = android_input_cheat(text, delay_ms);
