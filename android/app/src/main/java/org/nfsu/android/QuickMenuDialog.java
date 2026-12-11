@@ -137,6 +137,15 @@ final class QuickMenuDialog {
                         new Runnable() { @Override public void run() { activity.openLauncher(); } });
             }
         });
+        tile(tiles, "📷", t("Captura", "Screenshot"), new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                dialog.dismiss();
+                // after the menu has left the screen
+                activity.getWindow().getDecorView().postDelayed(new Runnable() {
+                    @Override public void run() { activity.takeScreenshot(); }
+                }, 350);
+            }
+        });
         tile(tiles, "🎲", t("Trucos", "Cheats"), new View.OnClickListener() {
             @Override public void onClick(View v) {
                 Trucos.mostrar(activity, new Runnable() { @Override public void run() { close(); } });
@@ -211,8 +220,13 @@ final class QuickMenuDialog {
         int level = b.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1);
         int scale = b.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100);
         int plugged = b.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0);
-        if (level < 0 || scale <= 0) return time;
-        return (plugged != 0 ? "⚡ " : "🔋 ") + Math.round(level * 100f / scale) + " % · " + time;
+        String heat = "";
+        android.os.PowerManager pm = (android.os.PowerManager) activity.getSystemService(android.content.Context.POWER_SERVICE);
+        if (pm != null && pm.getCurrentThermalStatus() >= android.os.PowerManager.THERMAL_STATUS_MODERATE)
+            heat = "🌡 " + (pm.getCurrentThermalStatus() >= android.os.PowerManager.THERMAL_STATUS_SEVERE
+                    ? t("Muy caliente", "Very hot") : t("Caliente", "Hot")) + " · ";
+        if (level < 0 || scale <= 0) return heat + time;
+        return heat + (plugged != 0 ? "⚡ " : "🔋 ") + Math.round(level * 100f / scale) + " % · " + time;
     }
 
     /** Nothing in the menu takes Android's focus (no whitish highlight, no focus jumps). */
@@ -340,6 +354,29 @@ final class QuickMenuDialog {
                 LauncherSettings.setShowFps(activity, value == 1);
                 activity.setFpsOverlayVisible(value == 1);
             }
+        }, null);
+        final LauncherSettings audio = new LauncherSettings(activity);
+        try {
+            audio.load();
+        } catch (IOException exception) {
+            Log.w("NFSU", "Cannot read launcher settings", exception);
+        }
+        addRow(t("Volumen general", "Master volume"), new Row() {
+            @Override public String[] values() { return Estilo.porcentajes(); }
+            @Override public int get() {
+                return Math.round(Math.max(0, Math.min(100,
+                        audio.envValue("RECOMP_AUDIO_VOLUME", LauncherSettings.DEFAULT_VOLUME))) / 10f);
+            }
+            @Override public void set(int value) {
+                GameActivity.nativeSetVolume(value * 10);
+                audio.env.put("RECOMP_AUDIO_VOLUME", Integer.toString(value * 10));
+                saveEnv(audio);
+            }
+        }, null);
+        addRow(t("Pausar la carrera al abrir este menú", "Pause the race when this menu opens"), new Row() {
+            @Override public String[] values() { return offOn(); }
+            @Override public int get() { return LauncherSettings.pauseRace(activity) ? 1 : 0; }
+            @Override public void set(int value) { LauncherSettings.setPauseRace(activity, value == 1); }
         }, null);
         addRow(t("Botón de menú en pantalla", "On-screen menu button"), new Row() {
             @Override public String[] values() { return QuickMenuDialog.menuButtonNames(activity); }

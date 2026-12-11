@@ -482,7 +482,8 @@ public final class LauncherActivity extends Activity {
         });
         LinearLayout sound = section(t("Sonido", "Sound"));
         choice(sound, t("Volumen general", "Master volume"), Estilo.porcentajes(),
-                Math.round(Math.max(0, Math.min(100, settings.envValue("RECOMP_AUDIO_VOLUME", 100))) / 10f),
+                Math.round(Math.max(0, Math.min(100, settings.envValue("RECOMP_AUDIO_VOLUME",
+                        LauncherSettings.DEFAULT_VOLUME))) / 10f),
                 new Estilo.Cambio() {
             @Override public void al(int i) {
                 settings.env.put("RECOMP_AUDIO_VOLUME", Integer.toString(i * 10));
@@ -509,6 +510,10 @@ public final class LauncherActivity extends Activity {
                 LauncherSettings.setGameVibration(LauncherActivity.this, i);
                 Estilo.vibrar(LauncherActivity.this, i, 60);
             }
+        });
+        check(controls, t("Pausar la carrera al abrir el menú rápido", "Pause the race when the quick menu opens"),
+                LauncherSettings.pauseRace(this), new Estilo.Cambio() {
+            @Override public void al(int on) { LauncherSettings.setPauseRace(LauncherActivity.this, on == 1); }
         });
         note(controls, t("La vibración del juego se nota en el teléfono cuando juegas sin mando (con mando vibra el mando).",
                 "Game vibration is felt on the phone when you play without a controller (a controller rumbles itself)."));
@@ -718,6 +723,7 @@ public final class LauncherActivity extends Activity {
             LauncherSettings.setMenuButton(this, 0);
             LauncherSettings.setTouchVibration(this, 0);
             LauncherSettings.setGameVibration(this, 2);
+            LauncherSettings.setPauseRace(this, true);
         } else if (tab == 1) {
             Rendimiento.aplicarPerfil(settings, 1);
             settings.options.put("fsr_sharpness", "1");

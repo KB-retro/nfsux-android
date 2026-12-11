@@ -1,6 +1,8 @@
 <div align="center">
 
-<img src="assets/branding/nfsux-logo.png" alt="Underground" width="520">
+<img src="assets/branding/underground-banner.jpg" alt="Underground" width="100%">
+
+# Underground
 
 ### Recompilación estática de Xbox para Android
 
@@ -17,32 +19,45 @@ sin emulador.
 
 ## Funciones
 
-- **Traducción al español** del launcher, los ajustes y el editor de controles
-  táctiles (también en inglés y ruso; sigue el idioma del sistema).
-- **Pantalla de ajustes en el launcher**, sin editar archivos a mano:
-  - Gráficos: 60 FPS por defecto (o 30), escala de resolución, FXAA, filtro anisotrópico,
-    reflejos, desenfoque/bloom y píxeles cuadrados.
-  - Formato de imagen: automático, panorámico 16:9 o clásico 4:3. En
-    automático, las pantallas 4:3 (por ejemplo consolas retro Android) usan la
-    imagen 4:3 original a pantalla completa, sin franjas negras.
-  - Volumen general.
-  - Idioma del juego: español por defecto, o inglés, francés, alemán o
-    italiano. El disco USA ya trae los textos de todos; las voces siguen en
-    inglés, y los vídeos que no estén en el idioma elegido se ven en inglés.
-  - Inicio automático opcional.
-- **Escalado FSR 1.0** (AMD) con nitidez ajustable: imagen más nítida sin subir la resolución real.
-- **Menú rápido en partida** (Atrás o Select + Start): gráficos, FSR, contador de FPS, controles táctiles con mando, núcleos rápidos, editor de controles táctiles y créditos, al momento y sin salir de la carrera.
-- **Menús del juego como en la Xbox**: las opciones del port están en el menú rápido y en el launcher, no dentro de los menús originales.
-- **Contador de FPS** en pantalla.
-- **Copia de seguridad de partidas**: exporta e importa perfiles, progreso de
-  la carrera y opciones en un `.zip`.
-- **Jugar / Ajustes / Cambiar carpeta** al abrir la app.
-- Aviso claro si la carpeta tiene otra versión del juego (por ejemplo PAL).
-- Nombre, logo e icono propios.
+### Lanzador
 
-- Controles táctiles personalizables en carrera, menús táctiles, vibración y
-  compatibilidad con mandos.
-- Renderizado Vulkan con panorámico 16:9 o 4:3, reflejos en los coches, mipmaps y FXAA.
+- Ilustración a pantalla completa (versión 16:9 en pantallas panorámicas y 4:3
+  en el resto), con lluvia animada.
+- **Jugar**, Opciones, Partidas, Carpeta, Ayuda y Salir; se maneja entero con
+  el mando (Ⓐ sobre un ajuste para cambiarlo con ◀ ▶, L1 / R1 cambian de
+  sección).
+- Opciones por secciones, guardadas al momento:
+  - **Juego**: idioma (español por defecto, o inglés, francés, alemán o
+    italiano), formato de imagen (automático, panorámico 16:9 o clásico 4:3),
+    contador de FPS, volumen, controles e inicio automático.
+  - **Imagen**: perfiles Ligero / Equilibrado / Alto / Máximo, escala de
+    resolución, 30 o 60 FPS, FXAA o **FSR 1.0** con nitidez ajustable, filtro
+    anisotrópico, reflejos, desenfoque y píxeles cuadrados.
+  - **Rendimiento**: núcleos rápidos, ayuda de rendimiento de Android (ADPF),
+    modo de rendimiento sostenido y valores recomendados para tu dispositivo.
+  - **Partidas**: exporta e importa perfiles, progreso y opciones en un `.zip`.
+  - **Créditos**.
+- «Restablecer esta sección» en cada apartado.
+- Si la app se cerró por un error, lo enseña al volver a abrirla; y puedes
+  guardar el registro técnico en un archivo para enviarlo.
+
+### En partida
+
+- **Menú rápido** (botón ☰ en pantalla, Atrás o Select + Start): pausa la
+  carrera, y desde él cambias gráficos, FSR, volumen, contador de FPS,
+  vibración y controles táctiles al momento. También hace **capturas de
+  pantalla**, muestra batería, hora y temperatura, y vuelve al lanzador o sale.
+- **Trucos** del juego original (todas las pistas de circuito, drag, drift y
+  sprint, física de drift, piezas de nivel 1): eliges uno en el menú principal
+  y la app pulsa la combinación por ti.
+- **Botón ☰ flotante** para jugar sin mando: se puede arrastrar y se esconde
+  solo al conectar un mando.
+- Controles táctiles personalizables (tamaño, posición, opacidad, plantillas),
+  vibración al tocarlos y vibración del juego en el teléfono.
+- Compatible con mandos; el menú rápido y el lanzador se manejan con ellos.
+- Renderizado Vulkan con panorámico adaptado a la pantalla, reflejos en los
+  coches, mipmaps, FXAA y FSR, y salida pre-rotada para gastar menos GPU.
+- Aviso claro si la carpeta tiene otra versión del juego (por ejemplo PAL).
 
 Detalles técnicos (en inglés) en [android/README.md](android/README.md).
 
@@ -59,16 +74,16 @@ Detalles técnicos (en inglés) en [android/README.md](android/README.md).
 ## Instalación
 
 1. Necesitas un móvil o consola Android **ARM64** con **Android 11 o superior**.
-2. Descarga la APK (ver [Compilar con GitHub Actions](#compilar-con-github-actions))
-   e instálala. Si Android lo pide, permite instalar apps de origen desconocido.
+2. Descarga la APK (la compila el flujo **Android APK** de la pestaña
+   *Actions* de este repositorio) e instálala. Si Android lo pide, permite instalar apps de origen desconocido.
 3. Copia en el móvil la carpeta del juego **extraída** de tu disco original de
    Xbox **NTSC-U (USA)**: debe contener `default.xbe`, `CARS`, `FRONTEND`,
    `GLOBAL`, `LANGUAGES`, `MOVIES`, `SOUND` y `TRACKS`. Puede estar en la
    memoria interna, una tarjeta SD o un USB. No se admite la ISO sin extraer.
-4. Abre **Underground**, pulsa **Seleccionar carpeta**, elige esa
-   carpeta y concede el acceso de lectura.
-5. Pulsa **Jugar**. En **Ajustes** puedes cambiar gráficos, sonido, idioma,
-   el contador de FPS y hacer copias de seguridad de tus partidas.
+4. Abre **Underground**, pulsa **Elegir carpeta**, elige esa carpeta y
+   concede el acceso de lectura.
+5. Pulsa **Jugar**. En **Opciones** puedes cambiar gráficos, sonido, idioma,
+   controles y rendimiento, y en **Partidas** hacer copias de seguridad.
 
 La carpeta del juego se lee directamente y no se copia dentro de la app:
 mantenla disponible mientras juegas. Las partidas, ajustes y registros se
@@ -76,7 +91,7 @@ guardan en `Android/data/org.nfsu.android/files/`.
 
 Al actualizar a una APK nueva, normalmente se instala encima. Si Android no lo
 permite (la firma puede cambiar entre compilaciones), exporta antes las
-partidas en **Ajustes → Exportar partidas**, desinstala, instala la nueva e
+partidas en **Partidas → Exportar partidas**, desinstala, instala la nueva e
 impórtalas.
 
 ## Licencia

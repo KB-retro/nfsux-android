@@ -181,6 +181,7 @@ int android_input_cheat(const char *sequence, int delay_ms)
         else if (!strcmp(token, "W")) analog = XBOX_BUTTON_WHITE;
         else if (!strcmp(token, "LT")) analog = XBOX_BUTTON_LTRIGGER;
         else if (!strcmp(token, "RT")) analog = XBOX_BUTTON_RTRIGGER;
+        else if (!strcmp(token, "S")) digital = XBOX_GAMEPAD_START;
         else if (!strcmp(token, "_")) { }                 /* a pause: nothing pressed */
         else { count = 0; break; }                       /* unknown button: type nothing */
         cheat_steps[count].digital = digital;
@@ -190,7 +191,7 @@ int android_input_cheat(const char *sequence, int delay_ms)
     cheat_count = count;
     cheat_start = SDL_GetTicks() + (Uint32)(delay_ms > 0 ? delay_ms : 0);
     SDL_UnlockJoysticks();
-    NFS_LOG_INFO("input", "[CHEAT] typing %d buttons: %s\n", count, sequence);
+    NFS_LOG_INFO("input", "[TYPED] %d buttons: %s\n", count, sequence);
     return count;
 }
 

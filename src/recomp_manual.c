@@ -1098,6 +1098,24 @@ JNIEXPORT jint JNICALL Java_org_nfsu_android_GameActivity_nativeCheat(JNIEnv *en
     return count;
 }
 
+/* Quick menu opened during a race: press Start for the player so the game
+ * shows its own pause menu (the race does not run on behind the menu).
+ * Returns 1 when it did, 0 outside a race. */
+JNIEXPORT jint JNICALL Java_org_nfsu_android_GameActivity_nativePauseRace(JNIEnv *env, jclass cls)
+{
+    (void)env; (void)cls;
+    if (MEM32(NFSU1_GAMEFLOW_STATE) != 6) return 0;
+    return android_input_cheat("S", 0) > 0;
+}
+
+/* Master volume (0..100), applied at once; the launcher file keeps it. */
+extern void xa2_set_master_volume(float v);
+JNIEXPORT void JNICALL Java_org_nfsu_android_GameActivity_nativeSetVolume(JNIEnv *env, jclass cls, jint percent)
+{
+    (void)env; (void)cls;
+    xa2_set_master_volume((float)(percent < 0 ? 0 : percent > 100 ? 100 : percent) / 100.0f);
+}
+
 /* Quick menu (GameActivity, UI thread): the same rows as Options -> Camera
  * plus FSR Sharpness, applied at once and saved like the in-game rows. */
 JNIEXPORT jint JNICALL Java_org_nfsu_android_GameActivity_nativeOptionCount(JNIEnv *env, jclass cls)

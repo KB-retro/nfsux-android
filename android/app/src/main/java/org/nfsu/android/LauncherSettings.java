@@ -82,6 +82,16 @@ final class LauncherSettings {
         prefs(context).edit().putInt("game_vibration", value).commit();
     }
 
+    /** Opening the quick menu during a race also shows the game's pause menu. */
+    static boolean pauseRace(Context context) { return prefs(context).getBoolean("pause_race", true); }
+
+    static void setPauseRace(Context context, boolean value) {
+        prefs(context).edit().putBoolean("pause_race", value).commit();
+    }
+
+    /** RECOMP_AUDIO_VOLUME when unset (apu_xaudio2.c starts at half volume). */
+    static final int DEFAULT_VOLUME = 50;
+
     private static int clamp(int value, int count) { return Math.max(0, Math.min(count - 1, value)); }
 
     LauncherSettings load() throws IOException {

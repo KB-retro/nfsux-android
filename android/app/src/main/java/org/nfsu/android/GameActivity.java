@@ -258,11 +258,21 @@ public final class GameActivity extends SDLActivity {
     private android.app.Dialog quickMenu;
     private boolean selectHeld, startHeld;
 
-    private void showQuickMenu() { showQuickMenu(Estilo.hayMando()); }
+    private void showQuickMenu() { showQuickMenu(Estilo.hayMando(), false); }
 
-    private void showQuickMenu(boolean withController) {
+    private void showQuickMenu(boolean withController) { showQuickMenu(withController, false); }
+
+    /** startSent: Select + Start already reached the game, which paused a race by itself. */
+    private void showQuickMenu(boolean withController, boolean startSent) {
         if (isFinishing() || isDestroyed() || (quickMenu != null && quickMenu.isShowing())) return;
         if (raceControls != null) raceControls.cancelInput();
+        if (!startSent && LauncherSettings.pauseRace(this)) {
+            try {
+                nativePauseRace();
+            } catch (UnsatisfiedLinkError error) {
+                android.util.Log.w("NFSU", "pause: " + error);
+            }
+        }
         selectHeld = startHeld = false;
         quickMenu = QuickMenuDialog.show(this, withController);
         updateMenuButton();
@@ -407,6 +417,74 @@ public final class GameActivity extends SDLActivity {
         }
     }
 
+    // ---------------------------------------------------------------- screenshot
+    /** Copies what the game shows into Pictures/Underground (after the quick menu has gone). */
+    void takeScreenshot() {
+        final SDLSurface surface = mSurface;
+        if (surface == null || surface.getWidth() == 0 || !surface.getHolder().getSurface().isValid()) return;
+        final android.graphics.Bitmap bitmap = android.graphics.Bitmap.createBitmap(surface.getWidth(), surface.getHeight(),
+                android.graphics.Bitmap.Config.ARGB_8888);
+        final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
+        try {
+            android.view.PixelCopy.request(surface, bitmap, new android.view.PixelCopy.OnPixelCopyFinishedListener() {
+                @Override public void onPixelCopyFinished(int result) {
+                    if (result != android.view.PixelCopy.SUCCESS) {
+                        bitmap.recycle();
+                        screenshotDone(false);
+                        return;
+                    }
+                    new Thread(new Runnable() {
+                        @Override public void run() {
+                            final boolean ok = saveScreenshot(bitmap);
+                            bitmap.recycle();
+                            runOnUiThread(new Runnable() { @Override public void run() { screenshotDone(ok); } });
+                        }
+                    }, "screenshot").start();
+                }
+            }, ui);
+        } catch (IllegalArgumentException error) {
+            bitmap.recycle();
+            screenshotDone(false);
+        }
+    }
+
+    private boolean saveScreenshot(android.graphics.Bitmap bitmap) {
+        android.content.ContentValues values = new android.content.ContentValues();
+        values.put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, "underground-" + new java.text.SimpleDateFormat(
+                "yyyyMMdd-HHmmss", java.util.Locale.ROOT).format(new java.util.Date()) + ".png");
+        values.put(android.provider.MediaStore.Images.Media.MIME_TYPE, "image/png");
+        values.put(android.provider.MediaStore.Images.Media.RELATIVE_PATH,
+                android.os.Environment.DIRECTORY_PICTURES + "/Underground");
+        values.put(android.provider.MediaStore.Images.Media.IS_PENDING, 1);
+        android.content.ContentResolver resolver = getContentResolver();
+        Uri uri = null;
+        try {
+            uri = resolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+            if (uri == null) return false;
+            try (java.io.OutputStream out = resolver.openOutputStream(uri)) {
+                if (out == null || !bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out))
+                    throw new java.io.IOException("cannot write the picture");
+            }
+            values.clear();
+            values.put(android.provider.MediaStore.Images.Media.IS_PENDING, 0);
+            resolver.update(uri, values, null, null);
+            return true;
+        } catch (java.io.IOException | RuntimeException error) {
+            android.util.Log.w("NFSU", "screenshot", error);
+            if (uri != null) resolver.delete(uri, null, null);
+            return false;
+        }
+    }
+
+    private void screenshotDone(boolean ok) {
+        if (isFinishing() || isDestroyed()) return;
+        if (ok) Estilo.vibrar(this, Math.max(1, LauncherSettings.touchVibration(this)), 20);
+        android.widget.Toast.makeText(this, ok
+                ? Estilo.t(this, "📷 Captura guardada en Imágenes › Underground", "📷 Screenshot saved to Pictures › Underground")
+                : Estilo.t(this, "No se pudo hacer la captura", "Could not take the screenshot"),
+                android.widget.Toast.LENGTH_SHORT).show();
+    }
+
     /** Vibration levels from the launcher or the quick menu. */
     void applyVibration() {
         if (raceControls != null) raceControls.setVibration(LauncherSettings.touchVibration(this));
@@ -457,7 +535,7 @@ public final class GameActivity extends SDLActivity {
             else startHeld = down;
             if (down && event.getRepeatCount() == 0 && selectHeld && startHeld) {
                 boolean handled = super.dispatchKeyEvent(event);
-                showQuickMenu(true);
+                showQuickMenu(true, true);
                 return handled;
             }
         }
@@ -585,6 +663,10 @@ public final class GameActivity extends SDLActivity {
     static native void nativeSetTouchWithController(boolean on);
     /** Types the game's own cheat code for player one (recomp_manual.c, android_input.c). */
     static native int nativeCheat(String sequence, int delayMs);
+    /** Presses Start for the player during a race (the game's pause menu); 1 if it did. */
+    static native int nativePauseRace();
+    /** Master volume 0..100, applied at once. */
+    static native void nativeSetVolume(int percent);
 
     private static native void nativeSurfaceChanged(Surface surface, int width, int height);
 
