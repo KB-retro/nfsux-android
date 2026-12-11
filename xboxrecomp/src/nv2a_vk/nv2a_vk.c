@@ -2884,7 +2884,12 @@ static int create_swapchain(void)
     NFS_LOG_INFO("graphics", "[VKROT] requested=%d failed=%d current=%u selected=%u rotation=%u logical=%ux%u buffer=%ux%u\n",
         s_android_prerotate, s_android_prerotate_failed, caps.currentTransform, ci.preTransform, s_sc_rotation,
         s_sc_logical_extent.width, s_sc_logical_extent.height, s_sc_extent.width, s_sc_extent.height);
-    xbox_video_set_output_size(s_sc_logical_extent.width, s_sc_logical_extent.height);
+    /* The game runs in landscape only: an extent reported in the panel's
+     * native (portrait) orientation would read as narrower than 4:3 and leave
+     * the 4:3 picture stretched over the whole screen. */
+    xbox_video_set_output_size(
+        s_sc_logical_extent.width > s_sc_logical_extent.height ? s_sc_logical_extent.width : s_sc_logical_extent.height,
+        s_sc_logical_extent.width > s_sc_logical_extent.height ? s_sc_logical_extent.height : s_sc_logical_extent.width);
     NFS_LOG_INFO("graphics", "[WIDE] adaptive=%d output=%ux%u aspect=%.6f\n",
         xbox_video_adaptive_widescreen(), s_sc_logical_extent.width, s_sc_logical_extent.height,
         xbox_video_output_aspect());

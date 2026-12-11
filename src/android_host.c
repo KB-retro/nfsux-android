@@ -150,7 +150,8 @@ JNIEXPORT void JNICALL Java_org_nfsu_android_GameActivity_nativeSurfaceChanged(
     host_window.width = width;
     host_window.height = height;
     if (window && width > 0 && height > 0)
-        xbox_video_set_output_size((uint32_t)width, (uint32_t)height);
+        xbox_video_set_output_size((uint32_t)(width > height ? width : height),
+                                   (uint32_t)(width > height ? height : width));   /* landscape only */
     menu_touch_cancel();
     race_touch_cancel();
     if (old != window) host_window.generation++;
