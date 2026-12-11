@@ -24,6 +24,7 @@
  * has not given us any vertices". RECOMP_FB_DUMP=<prefix> writes the surface to
  * <prefix>NNN.bmp, so the result can be looked at without a display.
  */
+#include "../../include/nfsu_perf.h"
 #include "../../include/nfsu_log.h"
 #include <math.h>
 #include <stdio.h>
@@ -38,6 +39,15 @@
 #include "../d3d/d3d8_swizzle.h"
 #include "../d3d/d3d8_dxt.h"
 #include "nv2a_backend.h"
+#include "nv2a_indices.h"
+#include "nv2a_const_upload.h"
+#include "nv2a_raw_indices.h"
+#include "nv2a_ui_marker.h"
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#include "nv2a_fence_wait.h"
+static Nv2aFenceWait s_fence_wait = NV2A_FENCE_WAIT_INITIALIZER;
+#endif
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 extern void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch);
@@ -55,6 +65,23 @@ static int env_once(const char *name, int *cache)
 }
 static int pb_verbose(void)   { static int c = -1; return env_once("RECOMP_PB_EXEC_VERBOSE", &c); }
 static int pb_ffp_trace(void) { static int c = -1; return env_once("RECOMP_FFP_TRACE", &c); }
+static int pb_const_bulk_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+#ifdef __ANDROID__
+        char property[PROP_VALUE_MAX] = {0};
+        const char *value = getenv("RECOMP_PB_CONST_BULK");
+        if (!value && __system_property_get("debug.nfsu.const_bulk", property) > 0)
+            value = property;
+        enabled = !value || !*value || !strcmp(value, "1");
+#else
+        enabled = 0;
+#endif
+        NFS_LOG_INFO("graphics", "[PBCONST] bulk=%d (startup only)\n", enabled);
+    }
+    return enabled;
+}
 void nv2a_pb_exec_report(void);
 
 /* Would writing this surface land on the title's own image?
@@ -434,7 +461,30 @@ static float reg_f(uint32_t method) { float f; memcpy(&f, &s_reg[method / 4], 4)
 
 static uint32_t s_sem_va;
 static uint32_t s_vtx_epoch;            /* Nv2aRawBatch.vtx_epoch */
-void nv2a_pb_set_semaphore_target(uint32_t guest_va) { s_sem_va = guest_va; }
+void nv2a_pb_set_semaphore_target(uint32_t guest_va)
+{
+#ifdef __ANDROID__
+    __atomic_store_n(&s_sem_va, guest_va, __ATOMIC_RELEASE);
+#else
+    s_sem_va = guest_va;
+#endif
+}
+
+int nv2a_pb_wait_semaphore(uint32_t guest_va, uint32_t submitted, uint32_t delta)
+{
+#ifdef __ANDROID__
+    if (!guest_va || (guest_va & 3u)
+            || guest_va != __atomic_load_n(&s_sem_va, __ATOMIC_ACQUIRE)) return 0;
+    uint32_t *word = (uint32_t *)((uint8_t *)xbox_GetMemoryOffset() + guest_va);
+    uint64_t perf_wait = nfsu_perf_begin();
+    nv2a_fence_wait(&s_fence_wait, word, submitted, delta, 1000000L);
+    nfsu_perf_end(NFSU_PERF_PB_SEMAPHORE, perf_wait);
+    return 1;
+#else
+    (void)guest_va; (void)submitted; (void)delta;
+    return 0;
+#endif
+}
 
 /* Slot + 1 of each method in s_unhandled: this runs millions of times a
  * second, so no search. The report sorts s_unhandled and rebuilds it. */
@@ -583,7 +633,7 @@ static void surface_apply_clip(void)
 #define NV097_SET_TRANSFORM_PROGRAM_START  0x1EA0
 #define NV097_SET_TRANSFORM_CONSTANT_LOAD  0x1EA4
 #define VP_SLOTS  136
-#define VP_CONSTS 192
+#define VP_CONSTS NV2A_VP_CONSTANTS
 
 static struct {
     uint32_t prog[VP_SLOTS][4];
@@ -3218,6 +3268,7 @@ void (*nv2a_raw_batch_hook)(Nv2aRawBatch *rb, float *attrs);
 static void raw_batch(void)
 {
     Nv2aRawBatch rb;
+    int index_direct = nv2a_raw_indices_direct(s_backend->flags, nv2a_raw_batch_hook != NULL);
     uint32_t lo = 0xFFFFFFFFu, hi = 0, i, a, nv;
     uint16_t present = 0, direct = 0;
 
@@ -3241,12 +3292,12 @@ static void raw_batch(void)
         s_raw_attrs = (float *)malloc((size_t)s_raw_cap_v * NV2A_RAW_ATTRS * 4
                                       * sizeof(float));
     }
-    if (s_gpu.idx_count > s_raw_cap_i) {
+    if (!index_direct && s_gpu.idx_count > s_raw_cap_i) {
         free(s_raw_idx);
         s_raw_cap_i = s_gpu.idx_count + 1024;
         s_raw_idx = (uint32_t *)malloc((size_t)s_raw_cap_i * sizeof(uint32_t));
     }
-    if (!s_raw_attrs || !s_raw_idx)
+    if (!s_raw_attrs || (!index_direct && !s_raw_idx))
         return;
     for (a = 0; a < NV2A_RAW_ATTRS && a < NV_VERTEX_ATTRS; a++)
         if (s_gpu.attr[a].size && s_gpu.attr[a].stride)
@@ -3276,15 +3327,12 @@ static void raw_batch(void)
             }
         }
     }
-    for (i = 0; i < s_gpu.idx_count; i++)
-        s_raw_idx[i] = s_gpu.idx[i] - lo;
+    nv2a_raw_indices_bind(&rb, index_direct, s_gpu.idx, s_raw_idx, s_gpu.idx_count, lo);
 
     rb.prim = s_gpu.prim;
     rb.vertex_count = nv;
     rb.attr_present = present;
     rb.attrs = s_raw_attrs;
-    rb.indices = s_raw_idx;
-    rb.index_count = s_gpu.idx_count;
     rb.regs = s_reg;
     rb.vp_program = (const uint32_t (*)[4])s_vp.prog;
     rb.vp_slots = VP_SLOTS;
@@ -4046,6 +4094,12 @@ static void flip_apply_retired(void)
 void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
 {
     static int inited;
+    int ui_begin;
+    if (nv2a_ui_marker(subch, method, param, &ui_begin)) {
+        if (!s_gpu.prim && s_backend && s_backend->ui_phase)
+            s_backend->ui_phase(ui_begin);
+        return;
+    }
 
     /* The shadow is the 3D class's register file: methods to the other
      * subchannels (2D surfaces, blits) share its offsets and must not land
@@ -4068,12 +4122,22 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
     /* BACK_END_WRITE_SEMAPHORE_RELEASE. The title's pointer already names the
      * semaphore word; SET_SEMAPHORE_OFFSET is not added (in X-Men Legends it
      * held 0xFF000000 at times, which put the write outside guest memory). */
-    if (method == 0x1D70)
+    if (method == 0x1D70) {
         s_vtx_epoch++;
-    if (method == 0x1D70 && s_sem_va) {
-        uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
-        *(volatile uint32_t *)(mem + s_sem_va) = param;
-        return;
+#ifdef __ANDROID__
+        uint32_t sem_va = __atomic_load_n(&s_sem_va, __ATOMIC_ACQUIRE);
+#else
+        uint32_t sem_va = s_sem_va;
+#endif
+        if (sem_va) {
+            uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
+#ifdef __ANDROID__
+            nv2a_fence_publish(&s_fence_wait, (uint32_t *)(mem + sem_va), param);
+#else
+            *(volatile uint32_t *)(mem + sem_va) = param;
+#endif
+            return;
+        }
     }
     /* The pattern object's SET_MONOCHROME_COLOR0 (0x0310) latches into
      * NV_PGRAPH_PATT_COLOR0 (0xFD400B10), and stock XDK D3D uses exactly that
@@ -4526,25 +4590,30 @@ uint32_t nv2a_pb_exec_run(uint32_t subch, uint32_t method, int noninc,
             s_reg_dirty[w >> 4] = 1;
         }
         if (s_gpu.prim)
-            for (i = 0; i < count && s_gpu.idx_count + 2 <= NV_MAX_INDICES; i++) {
-                s_gpu.idx[s_gpu.idx_count++] = (uint16_t)(p[i] & 0xFFFF);
-                s_gpu.idx[s_gpu.idx_count++] = (uint16_t)(p[i] >> 16);
-            }
+            s_gpu.idx_count = nv2a_append_indices16(s_gpu.idx, s_gpu.idx_count,
+                                                   NV_MAX_INDICES, p, count);
         return count;
     }
     if (!noninc && method >= NV097_SET_TRANSFORM_CONSTANT
-        && method + count * 4 <= NV097_SET_TRANSFORM_CONSTANT + 0x80) {
+        && method < NV097_SET_TRANSFORM_CONSTANT + 0x80
+        && count <= (NV097_SET_TRANSFORM_CONSTANT + 0x80 - method) / 4) {
         uint32_t slot = (method - NV097_SET_TRANSFORM_CONSTANT) / 4;
-        for (i = 0; i < count; i++, slot++) {
-            uint32_t w = (method / 4) + i;
-            if (s_reg[w] != p[i]) {
-                s_reg[w] = p[i];
-                s_reg_dirty[w >> 4] = 1;
+        /* Short packets are cheaper in the original scalar loop. */
+        if (count >= 16 && pb_const_bulk_enabled()) {
+            nv2a_shadow_write_run(s_reg, s_reg_dirty, method / 4, p, count);
+            s_vp.const_load = nv2a_constant_write_run(s_vp.c, s_vp.const_load, slot % 4, p, count);
+        } else {
+            for (i = 0; i < count; i++, slot++) {
+                uint32_t w = (method / 4) + i;
+                if (s_reg[w] != p[i]) {
+                    s_reg[w] = p[i];
+                    s_reg_dirty[w >> 4] = 1;
+                }
+                if (s_vp.const_load < VP_CONSTS)
+                    memcpy(&s_vp.c[s_vp.const_load][slot % 4], &p[i], 4);
+                if (slot % 4 == 3)
+                    s_vp.const_load++;
             }
-            if (s_vp.const_load < VP_CONSTS)
-                memcpy(&s_vp.c[s_vp.const_load][slot % 4], &p[i], 4);
-            if (slot % 4 == 3)
-                s_vp.const_load++;
         }
         s_vp.gen++;
         s_vp.const_gen++;

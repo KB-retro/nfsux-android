@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="touch_editor_instructions">Arrastra los botones • arrastra el título para mover este panel</string>
+    <string name="touch_editor_save">Guardar</string>
+    <string name="touch_editor_reset">Restablecer</string>
+    <string name="touch_editor_cancel">Cancelar</string>
+    <string name="touch_editor_save_failed">No se pudo guardar la disposición</string>
+    <string name="touch_editor_snap_to_grid">Ajustar a la cuadrícula</string>
+    <string name="touch_editor_select_button">Selecciona un botón para cambiar su tamaño</string>
+    <string name="touch_editor_presets">Perfiles</string>
+    <string name="touch_button_size">Tamaño del botón</string>
+    <string name="touch_button_size_percent">%1$s • %2$d%%</string>
+    <string name="touch_button_opacity">Opacidad de los botones</string>
+    <string name="touch_button_opacity_percent">Opacidad de los botones • %1$d%%</string>
+    <string-array name="touch_button_names">
+        <item>Menú</item>
+        <item>Acelerar</item>
+        <item>Frenar</item>
+        <item>Freno de mano</item>
+        <item>Subir marcha</item>
+        <item>Bajar marcha</item>
+        <item>Nitro</item>
+        <item>Izquierda</item>
+        <item>Derecha</item>
+        <item>Cámara</item>
+        <item>Recolocar coche</item>
+    </string-array>
+    <string name="touch_presets_title">Perfiles de controles</string>
+    <string-array name="touch_preset_actions">
+        <item>Guardar como</item>
+        <item>Cargar</item>
+        <item>Importar XML</item>
+        <item>Exportar XML</item>
+        <item>@string/touch_preset_delete</item>
+    </string-array>
+    <string name="touch_presets_close">Cerrar</string>
+    <string name="touch_preset_name">Nombre del perfil</string>
+    <string name="touch_preset_name_hint">Por ejemplo: Tablet</string>
+    <string name="touch_preset_invalid_name">Usa de 1 a 48 caracteres, sin símbolos reservados ni puntos al principio o al final</string>
+    <string name="touch_preset_overwrite_question">¿Sobrescribir «%1$s»?</string>
+    <string name="touch_preset_overwrite">Sobrescribir</string>
+    <string name="touch_preset_saved">Perfil guardado: %1$s</string>
+    <string name="touch_preset_save_failed">No se pudo guardar el perfil</string>
+    <string name="touch_preset_list_failed">No se pudo leer la lista de perfiles</string>
+    <string name="touch_presets_empty">Todavía no hay perfiles guardados</string>
+    <string name="touch_preset_delete_title">Borrar perfil</string>
+    <string name="touch_preset_load_title">Cargar perfil</string>
+    <string name="touch_preset_delete_question">¿Borrar «%1$s»?</string>
+    <string name="touch_preset_delete">Borrar</string>
+    <string name="touch_preset_delete_failed">No se pudo borrar el perfil</string>
+    <string name="touch_preset_load_failed">El perfil no es válido o no está disponible</string>
+    <string name="touch_preset_picker_unavailable">El selector de archivos del sistema no está disponible</string>
+    <string name="touch_preset_exported">Perfil exportado</string>
+    <string name="touch_preset_import_failed">No se pudo importar el perfil</string>
+    <string name="touch_preset_export_failed">No se pudo exportar el perfil</string>
+</resources>

@@ -23,7 +23,7 @@ nfsu.xbe=/path/to/Need For Speed Underground/default.xbe
 Build from the repository root, or open the root directory in Android Studio:
 
 ```sh
-./gradlew assembleDebug
+./build_debug.sh
 ```
 
 Gradle installs Python dependencies in its own virtual environment, runs the
@@ -31,10 +31,19 @@ recompilation pipeline, and builds the APK. The default XBE location is
 `game/Need For Speed Underground/default.xbe` relative to the repository root.
 Override it with `-Pnfsu.xbe=/path/to/default.xbe`; use
 `-Pnfsu.python=/path/to/python3` for a different Python interpreter.
+Android lifted code defaults to `-O2`, with FP contraction disabled. Use
+`-Pnfsu.genOpt=-O1` for a compiler return/repeat comparison. CPU-heavy audio
+voice processing and final mixdown also use `-O2` in Debug builds.
+Android manual game wrappers use `-O2` with the generated code's aliasing,
+integer-wrap and separate-FP-operation constraints; see
+[the wrapper validation report](../docs/android-manual-wrappers-o2.md).
 Generation tracks its inputs and writes under `android/app/build/`, so `clean` removes
 all generated Android sources. No game data is packaged in the APK.
 
 Output: `android/app/build/outputs/apk/debug/app-debug.apk`.
+The current packaged RC defaults are documented in
+[Android RC build](../docs/android-rc-build.md); the optimized startup modes
+do not require ADB properties on users' devices.
 
 ## Experimental menu touch
 
@@ -188,6 +197,19 @@ Xbox paths. Providers that return non-seekable streams are unsupported. Keep
 the selected drive connected while playing. Saves, settings and shader caches
 live under the app's external files directory, separately from the disc data.
 
+## Save files
+
+In Android's system **Files** interface, open the side menu and select
+**NFS Underground**. It exposes the existing `save/UserData/45410047/` folder:
+copy entire profile folders out to back them up, or copy them back to restore.
+Close the game before changing or copying saves. Keep the original folder names;
+if a name already exists, a new copy gets a numbered name instead of overwriting it.
+
+Updates keep the same save path. This is direct file access, so manual changes
+apply immediately and there is no automatic backup. Files copied elsewhere
+survive uninstalling the app; files left inside the app are removed with it.
+Third-party file managers need Storage Access Framework support to see this source.
+
 ## Graphics
 
 The Android Vulkan renderer targets **Vulkan 1.1**, using ordinary render
@@ -210,6 +232,17 @@ for every quad equally. Loading screens retain their original projection.
 HUD scope restoration and projection selection. They do not establish visual
 correctness or race stability on a device. The revised menu behavior still
 needs device validation.
+
+The [adaptive widescreen mode](../docs/adaptive-widescreen.md) is enabled by
+default and fills the actual screen aspect instead of fitting 16:9. It adapts racing FOV,
+preserves world and racing-HUD proportions, and stretches all menus,
+including pause, results, retry, tournament continuation and rewards.
+At 4:3 it keeps native camera/HUD geometry; on wider screens both garage
+and racing cameras expand horizontal FOV while retaining vertical framing.
+The user confirmed correct widescreen behavior on a device. Set
+`debug.nfsu.adaptive_wide=0` before restarting, or
+`RECOMP_ADAPTIVE_WIDESCREEN=0` in `nfsu1x_env.txt`, to restore the previous
+presentation. The environment entry takes precedence over the property.
 
 The Android host owns the SDL window and services events on SDL's main thread,
 independently of guest flips. GameActivity is the sole owner of fullscreen policy, using WindowInsetsController

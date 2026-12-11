@@ -54,6 +54,7 @@ Host queue/mapping regression test:
 
 ```sh
 cc -std=c11 -Wall -Wextra -Werror -Isrc tests/menu_touch.c src/menu_touch.c src/input_mode.c \
+  xboxrecomp/src/kernel/video_layout.c \
   -pthread -lm -o /tmp/nfsu-menu-touch-test
 /tmp/nfsu-menu-touch-test
 ```
@@ -115,8 +116,10 @@ checks and identity checks are not an allocator-level lifetime guarantee.
 cc -O1 -D__ANDROID__ -ffunction-sections -fdata-sections -Isrc \
   -Iandroid/app/build/generated/recomp tests/menu_touch_focus.c \
   src/recomp_manual.c src/feng_touch.c src/menu_touch.c src/input_mode.c \
+  src/widescreen.c src/widescreen_guest.c \
   src/touch_gesture.c src/touch_orbit.c src/feng_touch_carousel.c \
-  src/feng_touch_camera.c src/feng_touch_magazines.c -Wl,--gc-sections -pthread -lm \
+  src/feng_touch_camera.c src/feng_touch_magazines.c \
+  xboxrecomp/src/kernel/video_layout.c -Wl,--gc-sections -pthread -lm \
   -o /tmp/nfsu-menu-focus-test
 /tmp/nfsu-menu-focus-test
 ```
@@ -349,12 +352,70 @@ arrow/item/label hit areas, release-only taps and horizontal swipes. Empty-space
 drags use the shared direct camera orbit; captured controls cannot rotate it.
 No additional hooks in recomp_manual.c or fixed screen rectangles are needed.
 
+Choose Trade Car (UndergroundTradeCarScreen, 1FBDB0, handler B75E0)
+uses the same adapter at +48/+54. Its constructor B73F0 builds
+`master_thumb`/`thumb` objects; the car name is D6D32016. The shared strip
+now includes the rendered selected item, captions and browser arrows, rather
+than depending solely on the selected item's cached quad. Visible arrows or
+a caption keep swipes available when that quad is absent; arrows below a
+smaller thumbnail also extend the strip. Capture and camera blocking resolve
+the same geometry on every sample. Gap taps remain inert, swipes dispatch
+one native Left/Right on release, and the car area below the strip retains
+the garage camera behavior. Selection and the trade Next footer retain their
+existing native actions.
+
+The regression covers missing and smaller selected quads, lower arrows,
+zero selectable rows, gap taps, both swipe directions, camera crossing and
+screen transitions for Quick Race, both garage entry paths and Choose Trade
+Car. The previous adapter fails the missing-quad swipe assertion; the updated
+adapter passes it. Host queue/mapping and shared gesture tests also pass.
+
+On-device inspection on 2026-11-08 found why trade-car buttons and swipes
+were discarded while camera orbit continued to work. The active controller
+was UndergroundTradeCarScreen (1FBDB0), but `screen +0C` held 1FACB8, the
+string `MU_UG_TradeCareerCar.fng`, rather than its live FEng package
+(829523A0 in that session). The trade input filter compared the package
+pointer against this string address and rejected every package dispatch.
+Camera orbit runs independently after package dispatch, so it still worked.
+
+Resolve the live package from the screen registration (`reg +10` is the
+controller, `reg +14` is its package), retaining foreground ownership of
+the shared backdrop arrows. The same correction applies to trade confirmation
+and the subsequent PerformanceStats screen. The regression now stores the
+actual FNG-name string at `screen +0C` and covers backdrop ownership, arrow
+taps, inert gap taps, both release-only swipes, caption/Next activation and
+confirmation. The previous filter fails the arrow assertion with this fixture;
+the corrected filter passes the full host regression.
+
+For sensor input, the trade PerformanceStats pages reuse their native
+off-canvas NEXT_TAG and BACK_TAG text objects as Choose Car and Cancel.
+The pair is centred beneath the last rendered NOS row; hit bounds come from
+the actual text quads. Choose Car sends native Select through EF300, advancing
+from current-car stats to candidate stats and then the trade confirmation.
+Cancel sends native Back. Dragging between the buttons cancels activation.
+Their text, scale, position and custom-text flag are restored when sensor
+input is disabled or the active screen changes. Host coverage includes layout,
+actions and controller-mode restoration.
+Text is copied with the native DC410/E9300 owned-string setter. The guest
+input buffer must never be installed directly at object +60: native package
+destruction frees that field. Disabling custom-text mode restores localization
+through the original language key without resurrecting its freed old buffer.
+
+Device validation, 2026-11-09: the updated APK was installed on Xiaomi
+24076RP19G. Choose Car and Cancel were visible below the performance table.
+After replacing the initial direct +60 pointer substitution with DC410, the
+user confirmed that the Choose Car transition works without crashing. The
+final pair is centred using the actual rendered caption widths. This confirms
+the reported transition on that device; the other browser entry paths retain
+host regression coverage rather than new physical-device acceptance.
+
 Synthetic geometry/gesture regressions pass for both arrows, selected-item
 activation, both swipe directions, release-only dispatch, proportional camera
 rotation and stationary-finger stability on this screen. Queue/mapping tests
-also pass. APK assembly was blocked by the read-only Gradle cache; the requested
-permission to run the build outside the sandbox was declined. A new APK and
-physical-device validation remain pending.
+also pass. Root `./gradlew assembleDebug` passed with the updated shared
+adapter and produced `android/app/build/outputs/apk/debug/app-debug.apk`.
+Choose Trade Car device validation is recorded above; broader device coverage
+for the shared car browsers remains pending.
 
 Car Customization carousel gaps now capture swipe-only gestures across the
 640-wide FEng canvas, from the canvas top to the selected logo's rendered bottom plus
@@ -629,13 +690,39 @@ of overlay editing with no pad. Device visual acceptance remains pending.
 ### Shared paint palette touch
 
 All paint categories use the ColorPicker adapter in `feng_touch.c`. A tap
-previews a populated rendered swatch. Two taps on the same swatch within
-350 ms send native Select, preserving the controller's availability and
-purchase flow. A different color starts a new pair; empty cells, drags,
-cancellation and leaving the screen clear the pending pair. Confirmation
-consumes the pair, so a third tap cannot confirm again. Synthetic coverage
-checks preview, empty cells, drag cancellation, double tap and third tap.
+previews a populated rendered swatch. A second tap on that selected swatch
+sends native Select, preserving the controller's availability and purchase
+flow. The player can inspect the preview without a double-tap timeout.
+A different color, material, part or vinyl channel starts a new pair; empty
+cells, drags, cancellation and leaving the screen clear the pending pair.
+Confirmation consumes the pair, so a third tap cannot confirm again.
+Synthetic coverage checks preview, empty cells, drag cancellation, repeated
+taps after inspection and third-tap behavior.
 Device validation across paint categories remains pending.
+
+### Paint material arrows and Underground confirmation
+
+ColorPicker.fng supplies PrevMaterialArrow / NextMaterialArrow and the adjacent
+ColorCategoryLeftButton / ColorCategoryRightButton trigger glyphs. Touch joins
+each rendered pair, including its gap, with eight logical pixels of tolerance.
+On release it sends Pad_Button2 (C519BFC1) or Pad_Button3 (C519BFC2) through
+DE540 to C8A10. That handler wraps material index +B24 and rebuilds the palette
+through C80D0. Ordinary Left/Right would navigate swatches instead.
+
+Swatch and material-control gestures capture material +B24, vinyl channel +B20
+and part +B14. A change before release cancels the action; a material change
+also prevents a pending second tap from confirming a reused swatch record.
+The old 350 ms confirmation limit is removed, so a second tap can follow an
+inspection pause. Select still reaches C8A10's availability/ownership checks
+(C6540 / C67F0) and its original purchase dialog (C9820). Only that dialog's
+native callback applies the paint; touch never sends INSTALL_PAINT directly.
+
+Synthetic coverage checks arrows, trigger glyphs, gaps, release-only dispatch,
+drag cancellation, hidden/disabled arrows, stale material releases, a reused
+swatch across materials, confirmation after a pause and the existing vinyl
+channel workflow. Host focus/geometry, queue/mapping and gesture regressions
+passed; `./build_debug.sh` produced the debug APK. Physical-device purchase
+and material acceptance remain pending.
 
 ### TJ and Samantha unique rewards
 

@@ -93,6 +93,9 @@ static int s_vtrace;
 static uint32_t s_frame;
 /* Presented frames, read by the Android FPS overlay. */
 volatile uint32_t nv2a_vk_frames_presented;
+#ifdef __ANDROID__
+#include "nv2a_vk_specialization.h"
+#endif
 /* RECOMP_TEX_CHANGES=1: log every cached texture whose guest bytes changed
  * (re-uploaded). Finds textures a title frees while still drawing them. */
 static int s_tex_changes = -1;
@@ -102,6 +105,7 @@ static const uint32_t *s_regs;
 static const Nv2aRawBatch *s_batch;
 
 /* Hitch accounting, as in nv2a_gl. */
+static int s_hitch_timing = 1;
 static uint32_t s_hz_progs, s_hz_texs, s_hz_draws;
 static uint64_t s_hz_prog_ns, s_hz_tex_ns, s_hz_tex_bytes;
 static uint64_t hz_now(void)
@@ -135,6 +139,12 @@ static VkDeviceSize     s_ubo_align = 256;
 static uint32_t         s_ubo_range = 16384;
 static VkFormat         s_depth_fmt = VK_FORMAT_D24_UNORM_S8_UINT;
 static int              s_have_bc, s_have_depth_clamp;
+/* Opt-in GPU queue timestamps. Intervals include queue bubbles, not just
+ * shader occupancy; no extra submit, fence wait or query WAIT bit is used. */
+static float s_gpu_period;
+static uint32_t s_gpu_bits;
+static int s_gpu_profile;
+static int s_gpu_cube_profile;
 
 static PFN_vkCmdPushDescriptorSetKHR  p_push_desc;
 static PFN_vkCmdSetVertexInputEXT     p_vertex_input;
@@ -167,6 +177,12 @@ static VkExtent2D     s_sc_extent;
 /* Some drivers create more images than requested (Mali-G615 on Dimensity
  * returned over 8, so vkGetSwapchainImagesKHR answered VK_INCOMPLETE). */
 #define NV2A_VK_MAX_SC_IMAGES 16
+static VkExtent2D     s_sc_logical_extent;
+static uint32_t       s_sc_rotation;
+#include "nv2a_vk_prerotation.h"
+#ifdef __ANDROID__
+static int s_android_prerotate = -1, s_android_prerotate_failed;
+#endif
 static uint32_t       s_sc_count;
 static VkImage        s_sc_images[NV2A_VK_MAX_SC_IMAGES];
 static VkImageView    s_sc_views[NV2A_VK_MAX_SC_IMAGES];
@@ -210,6 +226,8 @@ static VkDeviceMemory alloc_mem(VkMemoryRequirements rq, VkMemoryPropertyFlags w
 
 #define VK_FRAMES 2
 #define VK_CBS 8
+#define GPU_PASS_LIMIT 64
+#include "nv2a_vk_cube_profile.h"
 #define RING_BYTES (48u << 20)
 
 typedef struct {
@@ -227,10 +245,25 @@ typedef struct {
     uint8_t        *ring_ptr;
     VkDeviceSize    ring_off;
     int             submitted;
+    VkQueryPool     gpu_queries;
+    uint32_t gpu_passes, gpu_barriers, gpu_pass_barriers, gpu_blits;
+    uint64_t gpu_draws, gpu_indices;
+    uint32_t gpu_depth_passes;
+    uint64_t gpu_depth_load_pixels, gpu_depth_store_pixels;
+    uint32_t gpu_pass_count;
+    int gpu_active_pass;
+    VkCubeProfile gpu_cube;
+    struct {
+        uint32_t target, width, height, clears, depth;
+        uint64_t draws, indices, compact_eligible, compact_selected;
+        const char *end_reason;
+    } gpu_targets[GPU_PASS_LIMIT];
     Garbage        *garbage;
     uint32_t        ngarbage, garbage_cap;
 #ifdef __ANDROID__
     VkDescriptorPool descriptors;
+    struct AndroidDescriptorCache *descriptor_cache;
+    struct AndroidDescriptorReuse *descriptor_reuse;
     VkFramebuffer *framebuffers;
     uint32_t nframebuffers, framebuffer_cap;
 #endif
@@ -241,18 +274,46 @@ static Frame *s_f;             /* the frame being recorded */
 static uint32_t s_fi;
 static VkCommandBuffer s_cb;   /* s_f->cbs[s_f->ncb] while recording */
 static uint32_t s_kick_draws, s_st_kicks;
-static uint32_t s_ring_gen; /* invalidates cached constants when the ring resets */
+static uint32_t s_ring_gen; /* invalidates cached uploads when the ring resets */
 static uint32_t s_cb_gen;      /* bumped at every vkBeginCommandBuffer */
 static int s_dyn_valid;
 
 #ifdef __ANDROID__
 static VkDescriptorSetLayout s_dsl, s_pp_dsl;
+static int s_android_dynamic_descriptors;
+static int s_android_descriptor_reuse;
+static int s_android_descriptor_contents;
+static void android_descriptor_cache_reset(Frame *frame);
 #include "nv2a_vk_android.h"
+#include "nv2a_vk_push_descriptors.h"
+#include "nv2a_vk_dynamic_descriptors.h"
+
+static int android_descriptor_reuse_requested(void)
+{
+    char property[PROP_VALUE_MAX] = {0};
+    const char *value = getenv("RECOMP_VK_DESCRIPTOR_REUSE");
+    if (!value && __system_property_get("debug.nfsu.descriptor_reuse", property) > 0)
+        value = property;
+    return !value || !*value || !strcmp(value, "1");
+}
+
+static int android_descriptor_contents_requested(void)
+{
+    char property[PROP_VALUE_MAX] = {0};
+    const char *value = getenv("RECOMP_VK_DESCRIPTOR_CONTENTS");
+    if (!value && __system_property_get("debug.nfsu.descriptor_contents", property) > 0)
+        value = property;
+    if (value && !strcmp(value, "2")) return 2; /* Count matches, keep original calls. */
+    return !value || !*value || !strcmp(value, "1");
+}
 #endif
 static void garbage_add_pipe(VkPipeline pipe);
 static void garbage_add(VkImage img, VkImageView view, VkDeviceMemory mem)
 {
     Frame *f = s_f;
+#ifdef __ANDROID__
+    android_framebuffer_retire_view(view, f);
+#endif
     if (f->ngarbage == f->garbage_cap) {
         f->garbage_cap = f->garbage_cap ? f->garbage_cap * 2 : 64;
         f->garbage = (Garbage *)realloc(f->garbage, f->garbage_cap * sizeof *f->garbage);
@@ -286,6 +347,134 @@ static void garbage_free(Frame *f)
     f->ngarbage = 0;
 }
 
+static void gpu_report(Frame *f)
+{
+    static uint64_t count, last;
+    static double game_sum, present_sum, game_max, present_max;
+    static uint64_t passes, barriers, pass_barriers, blits, draws, indices;
+    static uint64_t depth_passes, depth_load_pixels, depth_store_pixels;
+    static uint64_t cube_timed, cube_missing, cube_overflow, cube_faces, cube_mip_blits;
+    static double cube_copy_sum, cube_mip_sum;
+    static struct {
+        uint32_t target, width, height, depth;
+        const char *end_reason;
+        uint64_t calls, draws, indices, compact_eligible, compact_selected;
+        double ms;
+    } targets[GPU_PASS_LIMIT];
+    static double overflow_ms;
+    uint64_t ticks[3];
+    if (!f->gpu_queries || vkGetQueryPoolResults(s_dev, f->gpu_queries,
+            0, 3, sizeof ticks, ticks, sizeof ticks[0], VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+        return;
+    uint64_t mask = s_gpu_bits >= 64 ? UINT64_MAX : (1ull << s_gpu_bits) - 1;
+    double game = ((ticks[1] - ticks[0]) & mask) * (double)s_gpu_period / 1e6;
+    double present = ((ticks[2] - ticks[1]) & mask) * (double)s_gpu_period / 1e6;
+    game_sum += game;
+    present_sum += present;
+    if (game > game_max) game_max = game;
+    if (present > present_max) present_max = present;
+    count++;
+    passes += f->gpu_passes;
+    barriers += f->gpu_barriers;
+    pass_barriers += f->gpu_pass_barriers;
+    blits += f->gpu_blits;
+    draws += f->gpu_draws;
+    indices += f->gpu_indices;
+    depth_passes += f->gpu_depth_passes;
+    depth_load_pixels += f->gpu_depth_load_pixels;
+    depth_store_pixels += f->gpu_depth_store_pixels;
+    if (s_gpu_cube_profile) {
+        VkCubeProfileTimes times = gpu_cube_profile_read(&f->gpu_cube,
+            s_dev, f->gpu_queries, s_gpu_bits, s_gpu_period);
+        cube_copy_sum += times.copy_ms;
+        cube_mip_sum += times.mip_ms;
+        cube_timed += times.timed;
+        cube_missing += times.missing;
+        cube_overflow += f->gpu_cube.overflow;
+        cube_faces += f->gpu_cube.faces;
+        cube_mip_blits += f->gpu_cube.mip_blits;
+    }
+    uint64_t pass_ticks[GPU_PASS_LIMIT * 2];
+    if (f->gpu_pass_count && vkGetQueryPoolResults(s_dev, f->gpu_queries,
+            3, f->gpu_pass_count * 2, sizeof pass_ticks, pass_ticks,
+            sizeof pass_ticks[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+        for (uint32_t i = 0; i < f->gpu_pass_count; i++) {
+            const char *reason = f->gpu_targets[i].end_reason;
+            if (!reason) reason = "unknown";
+            double ms = ((pass_ticks[i * 2 + 1] - pass_ticks[i * 2]) & mask)
+                * (double)s_gpu_period / 1e6;
+            uint32_t j;
+            for (j = 0; j < GPU_PASS_LIMIT; j++) {
+                if (!targets[j].calls) {
+                    targets[j].target = f->gpu_targets[i].target;
+                    targets[j].width = f->gpu_targets[i].width;
+                    targets[j].height = f->gpu_targets[i].height;
+                    targets[j].depth = f->gpu_targets[i].depth;
+                    targets[j].end_reason = reason;
+                    break;
+                }
+                if (targets[j].target == f->gpu_targets[i].target
+                    && targets[j].width == f->gpu_targets[i].width
+                    && targets[j].height == f->gpu_targets[i].height
+                    && targets[j].depth == f->gpu_targets[i].depth
+                    && !strcmp(targets[j].end_reason, reason)) break;
+            }
+            if (j == GPU_PASS_LIMIT) overflow_ms += ms;
+            else {
+                targets[j].calls++;
+                targets[j].ms += ms;
+                targets[j].draws += f->gpu_targets[i].draws;
+                targets[j].indices += f->gpu_targets[i].indices;
+                targets[j].compact_eligible += f->gpu_targets[i].compact_eligible;
+                targets[j].compact_selected += f->gpu_targets[i].compact_selected;
+            }
+        }
+    }
+    uint64_t now = hz_now();
+    if (!last) last = now;
+    if (now - last >= 5000000000ull) {
+        NFS_LOG_INFO("performance", "[GPU5] frames=%llu game_ms=%.3f game_max_ms=%.3f present_ms=%.3f present_max_ms=%.3f passes=%.1f full_barriers=%.1f blits=%.1f pass_barriers=%.1f guest_draws=%.1f guest_indices=%.0f depth_passes=%.1f depth_load_mpix=%.3f depth_store_mpix=%.3f\n",
+            (unsigned long long)count, game_sum / count, game_max,
+            present_sum / count, present_max, (double)passes / count,
+            (double)barriers / count, (double)blits / count, (double)pass_barriers / count,
+            (double)draws / count, (double)indices / count,
+            (double)depth_passes / count, (double)depth_load_pixels / count / 1e6,
+            (double)depth_store_pixels / count / 1e6);
+        if (s_gpu_cube_profile)
+            NFS_LOG_INFO("performance", "[GPUCUBE] frames=%llu builds_per_frame=%.3f timed_per_frame=%.3f copy_ms=%.3f mip_ms=%.3f total_ms=%.3f faces_per_frame=%.1f mip_blits_per_frame=%.1f missing=%llu overflow=%llu\n",
+                (unsigned long long)count,
+                (double)(cube_timed + cube_missing + cube_overflow) / count,
+                (double)cube_timed / count, cube_copy_sum / count, cube_mip_sum / count,
+                (cube_copy_sum + cube_mip_sum) / count, (double)cube_faces / count,
+                (double)cube_mip_blits / count,
+                (unsigned long long)cube_missing, (unsigned long long)cube_overflow);
+        for (unsigned rank = 0; rank < 10; rank++) {
+            unsigned best = GPU_PASS_LIMIT;
+            for (unsigned j = 0; j < GPU_PASS_LIMIT; j++)
+                if (targets[j].calls && (best == GPU_PASS_LIMIT || targets[j].ms > targets[best].ms)) best = j;
+            if (best == GPU_PASS_LIMIT) break;
+            NFS_LOG_INFO("performance", "[GPUPASS] rank=%u target=%08X size=%ux%u end=%s ms_per_frame=%.3f calls_per_frame=%.1f draws_per_frame=%.1f indices_per_frame=%.0f compact_eligible_per_frame=%.1f compact_selected_per_frame=%.1f depth=%u\n",
+                rank + 1, targets[best].target, targets[best].width, targets[best].height,
+                targets[best].end_reason,
+                targets[best].ms / count, (double)targets[best].calls / count,
+                (double)targets[best].draws / count, (double)targets[best].indices / count,
+                (double)targets[best].compact_eligible / count, (double)targets[best].compact_selected / count,
+                targets[best].depth);
+            targets[best].calls = 0;
+        }
+        if (overflow_ms > 0)
+            NFS_LOG_INFO("performance", "[GPUPASS] overflow_ms_per_frame=%.3f\n", overflow_ms / count);
+        memset(targets, 0, sizeof targets);
+        overflow_ms = 0;
+        count = passes = barriers = pass_barriers = blits = draws = indices = 0;
+        depth_passes = depth_load_pixels = depth_store_pixels = 0;
+        cube_timed = cube_missing = cube_overflow = cube_faces = cube_mip_blits = 0;
+        cube_copy_sum = cube_mip_sum = 0;
+        game_sum = present_sum = game_max = present_max = 0;
+        last = now;
+    }
+}
+
 static void frame_begin(void)
 {
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
@@ -294,9 +483,17 @@ static void frame_begin(void)
         uint64_t perf_fence = nfsu_perf_begin();
         vkWaitForFences(s_dev, 1, &s_f->fence, VK_TRUE, UINT64_MAX);
         nfsu_perf_end(NFSU_PERF_VK_FENCE, perf_fence);
+        gpu_report(s_f);
         vkResetFences(s_dev, 1, &s_f->fence);
         s_f->submitted = 0;
     }
+    s_f->gpu_passes = s_f->gpu_barriers = s_f->gpu_pass_barriers = s_f->gpu_blits = 0;
+    s_f->gpu_draws = s_f->gpu_indices = 0;
+    s_f->gpu_depth_passes = 0;
+    s_f->gpu_depth_load_pixels = s_f->gpu_depth_store_pixels = 0;
+    s_f->gpu_pass_count = 0;
+    s_f->gpu_active_pass = -1;
+    gpu_cube_profile_reset(&s_f->gpu_cube);
     garbage_free(s_f);
     s_f->ring_off = 0;
     s_ring_gen++;
@@ -305,6 +502,11 @@ static void frame_begin(void)
     s_f->ncb = 0;
     s_cb = s_f->cbs[0];
     vkBeginCommandBuffer(s_cb, &bi);
+    if (s_f->gpu_queries) {
+        vkCmdResetQueryPool(s_cb, s_f->gpu_queries, 0,
+            gpu_timestamp_query_count(s_gpu_profile, s_gpu_cube_profile));
+        vkCmdWriteTimestamp(s_cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s_f->gpu_queries, 0);
+    }
     s_cb_gen++;
     s_dyn_valid = 0;
     s_kick_draws = 0;
@@ -345,12 +547,17 @@ typedef struct {
     uint32_t aa_sx, aa_sy;
     int dirty;                 /* written since the last barrier */
     uint32_t gen;              /* bumped by every draw and clear into it */
+    uint32_t screen_seen, screen_frame; /* selected as flip output recently */
+    int clear_pending;
+    VkClearColorValue clear_value;
 } VkSurf;
 
 typedef struct {
     uint32_t va, pw, ph;
     VkImage image; VkImageView view; VkDeviceMemory mem;
     uint32_t used;
+    int clear_pending;
+    VkClearDepthStencilValue clear_value;
 } VkDepthBuf;
 
 #define VK_MAX_SURF 32
@@ -413,28 +620,34 @@ static VkSurf    *s_last;
 static int         s_in_render;
 static VkSurf     *s_rt;
 static VkDepthBuf *s_rt_depth;
+static VkRect2D    s_sc_cur;            /* scissor set in this pass */
+static void pend_flush(void);
 
-static void barrier_all(void)
-{
-    VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
-    int i;
-    mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-    vkCmdPipelineBarrier(s_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
-    for (i = 0; i < VK_MAX_SURF; i++)
-        s_surf[i].dirty = 0;
-}
+#ifdef __ANDROID__
+static int s_reflection_instance_mode, s_main_instance_mode;
+#include "nv2a_vk_unused_depth.h"
+#include "nv2a_vk_draw_audit.h"
+#endif
+#include "nv2a_vk_barrier.h"
 
-static void end_rendering(void)
+static void end_rendering_at(const char *reason)
 {
     if (s_in_render) {
+#ifdef __ANDROID__
+        if (s_reflection_instance_mode == 1 || s_main_instance_mode == 1) pend_flush();
+        if (s_draw_audit) s_draw_audit_span++;
+#endif
         p_end_rendering(s_cb);
+        if (s_f->gpu_queries && s_f->gpu_active_pass >= 0) {
+            s_f->gpu_targets[s_f->gpu_active_pass].end_reason = reason;
+            vkCmdWriteTimestamp(s_cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                s_f->gpu_queries, 4 + (uint32_t)s_f->gpu_active_pass * 2);
+            s_f->gpu_active_pass = -1;
+        }
         s_in_render = 0;
     }
 }
-
-static VkRect2D s_sc_cur;               /* scissor set in this pass */
+#define end_rendering() end_rendering_at(__func__)
 
 static void set_viewport(uint32_t pw, uint32_t ph)
 {
@@ -470,43 +683,7 @@ static void set_surface_scissor(const uint32_t *r, const VkSurf *s)
     }
 }
 
-static void begin_rendering(VkSurf *s, VkDepthBuf *d)
-{
-    VkRenderingAttachmentInfo ca = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
-    VkRenderingAttachmentInfo da = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
-    VkRenderingInfo ri = { VK_STRUCTURE_TYPE_RENDERING_INFO };
-
-    if (s_in_render && s_rt == s && s_rt_depth == d)
-        return;
-    end_rendering();
-    barrier_all();
-    ca.imageView = s->view;
-    ca.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-    ca.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-    ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    ri.renderArea.extent.width = s->pw;
-    ri.renderArea.extent.height = s->ph;
-    if (d) {
-        if (d->pw < ri.renderArea.extent.width) ri.renderArea.extent.width = d->pw;
-        if (d->ph < ri.renderArea.extent.height) ri.renderArea.extent.height = d->ph;
-    }
-    ri.layerCount = 1;
-    ri.colorAttachmentCount = 1;
-    ri.pColorAttachments = &ca;
-    if (d) {
-        da.imageView = d->view;
-        da.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-        da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-        da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        ri.pDepthAttachment = &da;
-        ri.pStencilAttachment = &da;
-    }
-    p_begin_rendering(s_cb, &ri);
-    s_in_render = 1;
-    s_rt = s;
-    s_rt_depth = d;
-    set_viewport(s->pw, s->ph);
-}
+#include "nv2a_vk_render_pass.h"
 
 /* An image in GENERAL layout, from UNDEFINED; recorded outside rendering. */
 static void image_to_general(VkImage img, VkImageAspectFlags aspect)
@@ -613,6 +790,9 @@ static int make_image(uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags us
 
 /* ── Surfaces ─────────────────────────────────────────────────────── */
 
+static void native_ui_drop(VkSurf *s);
+static void native_ui_restore(VkSurf *s, int discard);
+
 static VkSurf *surf_find(uint32_t va)
 {
     int i;
@@ -655,6 +835,7 @@ static VkSurf *surf_get(uint32_t va, uint32_t w, uint32_t h, uint32_t aa_sx, uin
     if (s->image) {
         if (s_rt == s) end_rendering(), s_rt = NULL;
         if (s_last == s) s_last = NULL;
+        native_ui_drop(s);
         garbage_add(s->image, s->view, s->mem);
     }
     memset(s, 0, sizeof *s);
@@ -696,6 +877,8 @@ static void rescale_surfaces(double k)
         uint32_t pw, ph;
         if (!s->image)
             continue;
+        native_ui_restore(s, 0);
+        color_ready(s);
         stored_size(s->w, s->h, s->aa_sx, &pw, &ph);
         if (pw == s->pw && ph == s->ph)
             continue;
@@ -720,6 +903,7 @@ static void rescale_surfaces(double k)
         bl.dstOffsets[1].x = (int32_t)pw;
         bl.dstOffsets[1].y = (int32_t)ph;
         bl.dstOffsets[1].z = 1;
+        if (s_f->gpu_queries) s_f->gpu_blits++;
         vkCmdBlitImage(s_cb, s->image, VK_IMAGE_LAYOUT_GENERAL, img,
                        VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_LINEAR);
         garbage_add(s->image, s->view, s->mem);
@@ -774,9 +958,12 @@ static VkDepthBuf *depth_get(uint32_t va, uint32_t pw, uint32_t ph)
     return d;
 }
 
+#include "nv2a_vk_ui_native.h"
+
 /* The target of a draw or clear: surface (created on first use) and the
  * depth buffer of its zeta address. */
-static VkSurf *target(const Nv2aSurface *sf, uint32_t zeta_va, VkDepthBuf **dout)
+static VkSurf *target(const Nv2aSurface *sf, uint32_t zeta_va, VkDepthBuf **dout,
+                      int ui_draw, uint32_t clear_flags)
 {
     uint32_t bpp = sf->bytes_per_pixel ? sf->bytes_per_pixel : 4;
     uint32_t w = sf->pitch ? sf->pitch / bpp : sf->width;
@@ -788,7 +975,8 @@ static VkSurf *target(const Nv2aSurface *sf, uint32_t zeta_va, VkDepthBuf **dout
     if (!w || !h || !sf->color_va || w > 4096 || h > 4096)
         return NULL;
     s = surf_get(sf->color_va, w, h, sf->aa_sx ? sf->aa_sx : 1, sf->aa_sy ? sf->aa_sy : 1);
-    if (s && zeta_va)
+    if (s) native_ui_select(s, ui_draw, clear_flags);
+    if (s && zeta_va && !s_native_ui[s - s_surf].active)
         *dout = depth_get(zeta_va, s->pw, s->ph);
     if (s)
         s_last = s;
@@ -797,6 +985,7 @@ static VkSurf *target(const Nv2aSurface *sf, uint32_t zeta_va, VkDepthBuf **dout
 
 /* ── Textures ─────────────────────────────────────────────────────── */
 
+#include "nv2a_vk_texture_hash.h"
 typedef struct {
     uint32_t va, color, w, h, pitch, hash, bytes;
     uint32_t face;              /* cube map: bytes per face; 0 = 2D */
@@ -804,6 +993,9 @@ typedef struct {
     VkImage image; VkImageView view; VkDeviceMemory mem;
     VkFormat fmt;
     uint32_t used, checked;
+#ifdef __ANDROID__
+    VkTextureHashSnapshot *snapshot;
+#endif
 } VkTex;
 
 /* RECOMP_VK_MIPS=0: level 0 only (the old look). RECOMP_VK_ANISO=<n>:
@@ -825,6 +1017,38 @@ static VkDeviceMemory s_dummy_mem;
 static VkImage  s_dummy_cube_img;
 static VkImageView s_dummy_cube_view;
 static VkDeviceMemory s_dummy_cube_mem;
+
+#ifdef __ANDROID__
+static int s_texture_snapshot_mode = -1;
+static uint32_t s_texture_snapshot_live;
+static struct { uint64_t checks, hits, captures, allocations, oom, skipped; } s_texture_snapshot_stats;
+static VkTextureHashSnapshot s_texture_snapshot_pending;
+
+static int texture_snapshot_enabled(void)
+{
+    if (s_texture_snapshot_mode < 0) {
+        char property[PROP_VALUE_MAX] = {0};
+        const char *value = getenv("RECOMP_VK_TEXTURE_SAMPLES");
+        if (!value && __system_property_get("debug.nfsu.tex_samples", property) > 0)
+            value = property;
+        s_texture_snapshot_mode = !value || !*value || !strcmp(value, "1");
+        NFS_LOG_INFO("graphics", "[VKTEXS] enabled=%d bytes_per_entry=%zu (startup only)\n",
+            s_texture_snapshot_mode, sizeof(VkTextureHashSnapshot));
+    }
+    return s_texture_snapshot_mode;
+}
+
+static void texture_snapshot_store(VkTex *t)
+{
+    if (!t->snapshot) {
+        t->snapshot = malloc(sizeof *t->snapshot);
+        if (!t->snapshot) { s_texture_snapshot_stats.oom++; return; }
+        s_texture_snapshot_live++;
+        s_texture_snapshot_stats.allocations++;
+    }
+    memcpy(t->snapshot, &s_texture_snapshot_pending, sizeof *t->snapshot);
+}
+#endif
 
 uint64_t nv2a_gl_texture_bytes(void) { return s_tex_bytes; }
 uint32_t nv2a_gl_frame_count(void) { return s_frame; }
@@ -883,8 +1107,7 @@ static uint32_t bytes_hash(uint32_t va, uint32_t bytes)
         memcpy(&w, mem + i, 4);
         h = (h ^ w) * 16777619u;
     }
-    memcpy(&i, mem + bytes - 4, 4);
-    return (h ^ i) * 16777619u;
+    return (h ^ nv2a_vk_texture_hash_tail(mem, bytes)) * 16777619u;
 }
 
 static uint32_t tex_bytes(uint32_t color, uint32_t w, uint32_t h, uint32_t pitch)
@@ -893,6 +1116,13 @@ static uint32_t tex_bytes(uint32_t color, uint32_t w, uint32_t h, uint32_t pitch
     if (color == 0x0E || color == 0x0F) return ((w + 3) / 4) * ((h + 3) / 4) * 16;
     if (pitch) return pitch * h;
     return w * h * 4;
+}
+
+static uint32_t indexed_palette_entries(void)
+{
+    if (!(s_palette_reg & ~0x3Fu))
+        return 0;
+    return 256u >> ((s_palette_reg >> 2) & 3);
 }
 
 static uint32_t swizzle_index(uint32_t u, uint32_t v, uint32_t w, uint32_t h)
@@ -921,19 +1151,60 @@ static void swizzle_tables(uint32_t w, uint32_t h)
     s_swz_h = h;
 }
 
+#ifdef __ANDROID__
+#include "nv2a_vk_indexed.h"
+static struct {
+    uint64_t calls, tiled, scalar, invalid, tiled_pixels, scalar_pixels;
+} s_indexed_stats;
+
+static int indexed_tiles_enabled(void)
+{
+    static int mode = -1;
+    if (mode < 0) {
+        char property[PROP_VALUE_MAX] = {0};
+        const char *value = getenv("RECOMP_VK_INDEXED_TILES");
+        if (!value && __system_property_get("debug.nfsu.indexed_tiles", property) > 0)
+            value = property;
+        mode = !value || !*value || !strcmp(value, "1");
+        NFS_LOG_INFO("graphics", "[VKP8] tiles=%d neon=%d max_dimension=512 (startup only)\n",
+            mode, NV2A_VK_INDEXED_NEON);
+    }
+    return mode;
+}
+#endif
+
 static int decode_indexed(uint32_t va, uint32_t w, uint32_t h, uint32_t *out)
 {
     const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
-    uint32_t entries = 256u >> ((s_palette_reg >> 2) & 3);
+    uint32_t entries = indexed_palette_entries();
     const uint8_t *idx = mem + va;
     uint32_t x, y;
     uint32_t pal[256];
-    if (!(s_palette_reg & ~0x3Fu))
+#ifdef __ANDROID__
+    int tiles = indexed_tiles_enabled();
+    if (tiles) s_indexed_stats.calls++;
+#endif
+    if (!entries) {
+#ifdef __ANDROID__
+        if (tiles) s_indexed_stats.invalid++;
+#endif
         return 0;
+    }
     memcpy(pal, mem + s_palette_va, entries * 4);
     for (x = entries; x < 256; x++)
         pal[x] = pal[0];                     /* past the end reads entry 0 */
     swizzle_tables(w, h);
+#ifdef __ANDROID__
+    if (tiles && nv2a_vk_indexed_tiles(idx, w, h, pal, s_swz_x, s_swz_y, out)) {
+        s_indexed_stats.tiled++;
+        s_indexed_stats.tiled_pixels += (uint64_t)w * h;
+        return 1;
+    }
+    if (tiles) {
+        s_indexed_stats.scalar++;
+        s_indexed_stats.scalar_pixels += (uint64_t)w * h;
+    }
+#endif
     for (y = 0; y < h; y++) {
         const uint8_t *row = idx + s_swz_y[y];
         uint32_t *o = out + (size_t)y * w;
@@ -945,6 +1216,12 @@ static int decode_indexed(uint32_t va, uint32_t w, uint32_t h, uint32_t *out)
 
 static void tex_free(VkTex *t)
 {
+#ifdef __ANDROID__
+    if (t->snapshot) {
+        free(t->snapshot);
+        s_texture_snapshot_live--;
+    }
+#endif
     garbage_add(t->image, t->view, t->mem);
     s_tex_bytes -= t->bytes;
     tex_index_del(t);
@@ -1045,6 +1322,7 @@ static void gen_mips(VkImage img, uint32_t w, uint32_t h, uint32_t levels, uint3
         bl.dstOffsets[1].x = (int32_t)w;
         bl.dstOffsets[1].y = (int32_t)h;
         bl.dstOffsets[1].z = 1;
+        if (s_f->gpu_queries) s_f->gpu_blits++;
         vkCmdBlitImage(s_cb, img, VK_IMAGE_LAYOUT_GENERAL, img,
                        VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_LINEAR);
     }
@@ -1232,11 +1510,54 @@ static VkImageView tex_get(uint32_t va, uint32_t color, uint32_t w, uint32_t h, 
         return t->view;
     }
     uint64_t perf_hash = nfsu_perf_begin();
-    hash = bytes_hash(va, face ? face * 6 : tex_bytes(color, w, h, pitch));
-    if (color == 0x0B)
-        hash ^= bytes_hash(s_palette_va, 1024) * 31u;
+    uint32_t bytes = face ? face * 6 : tex_bytes(color, w, h, pitch);
+    /* P8 decoding consumes one byte per index. Four bytes per pixel is the
+     * size of the decoded Vulkan image, not the guest 2D texture. */
+    if (color == 0x0B && !face)
+        bytes = w * h;
+    uint32_t palette_bytes = color == 0x0B ? indexed_palette_entries() * 4u : 0;
+#ifdef __ANDROID__
+    int snapshot_on = texture_snapshot_enabled();
+    if (snapshot_on && (bytes < NV2A_VK_SNAPSHOT_MIN_BYTES || bytes > NV2A_VK_SNAPSHOT_MAX_BYTES)) {
+        s_texture_snapshot_stats.skipped++;
+        snapshot_on = 0;
+    }
+    if (snapshot_on) {
+        const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+        VkTextureHashSnapshot *previous = t ? t->snapshot : NULL;
+        if (previous) {
+            s_texture_snapshot_stats.checks++;
+            if (previous->hash == t->hash && previous->bytes == bytes
+                && previous->palette_bytes == palette_bytes
+                && nv2a_vk_texture_hash_matches(mem + va, bytes, previous->data)
+                && (!palette_bytes || nv2a_vk_texture_hash_matches(mem + s_palette_va,
+                    palette_bytes, previous->palette))) {
+                s_texture_snapshot_stats.hits++;
+                t->used = t->checked = s_frame;
+                tex_perf_end(NFSU_PERF_TEX_HASH, perf_hash);
+                return t->view;
+            }
+        }
+        s_texture_snapshot_stats.captures++;
+        s_texture_snapshot_pending.bytes = bytes;
+        s_texture_snapshot_pending.palette_bytes = palette_bytes;
+        hash = nv2a_vk_texture_hash_capture(mem + va, bytes, s_texture_snapshot_pending.data);
+        if (palette_bytes)
+            hash ^= nv2a_vk_texture_hash_capture(mem + s_palette_va, palette_bytes,
+                s_texture_snapshot_pending.palette) * 31u;
+        s_texture_snapshot_pending.hash = hash;
+    } else
+#endif
+    {
+        hash = bytes_hash(va, bytes);
+        if (palette_bytes)
+            hash ^= bytes_hash(s_palette_va, palette_bytes) * 31u;
+    }
     tex_perf_end(NFSU_PERF_TEX_HASH, perf_hash);
     if (t && t->hash == hash) {
+#ifdef __ANDROID__
+        if (snapshot_on) texture_snapshot_store(t);
+#endif
         t->used = t->checked = s_frame;
         return t->view;
     }
@@ -1284,6 +1605,9 @@ static VkImageView tex_get(uint32_t va, uint32_t color, uint32_t w, uint32_t h, 
     }
     t->hash = hash;
     t->used = t->checked = s_frame;
+#ifdef __ANDROID__
+    if (snapshot_on) texture_snapshot_store(t);
+#endif
 
     for (f = 0; f < layers; f++)
         tex_fill(t, va + f * face, f);
@@ -1309,17 +1633,28 @@ typedef struct {
     VkSurf  *src[6];
     uint32_t gen[6];
     uint32_t used;
+    uint32_t early_frame, sampled_frame;
+    int early_pending, sampled;
 } VkCube;
 #define VK_MAX_CUBE 4
 static VkCube s_cube[VK_MAX_CUBE];
+static int s_cube_early_preparing;
+static uint32_t s_cube_early_builds, s_cube_lazy_builds, s_cube_early_fallbacks;
+static uint32_t s_cube_early_hits;
 
 static VkImageView cube_from_surfaces(uint32_t va, uint32_t w, uint32_t h, uint32_t face,
                                       VkSurf *faces[6])
 {
     VkCube *c = NULL;
-    uint32_t f, size = 0;
+    uint32_t f, size = 0, cube_query = UINT32_MAX;
     int i, copied = 0;
 
+#ifdef __ANDROID__
+    if (s_draw_audit)
+        for (f = 0; f < 6; f++)
+            if (faces[f])
+                fprintf(s_draw_audit, "face\t%08x\t%u\t%08x\n", va, f, faces[f]->va);
+#endif
     for (f = 0; f < 6; f++)
         if (faces[f] && to_stored(w, faces[f]->pw, faces[f]->w) > size)
             size = to_stored(w, faces[f]->pw, faces[f]->w);
@@ -1352,13 +1687,24 @@ static VkImageView cube_from_surfaces(uint32_t va, uint32_t w, uint32_t h, uint3
             NFS_LOG_DEBUG("graphics", "  [VK] " "cube 0x%08X %ux%u from surfaces (stored %u)\n", va, w, h, size);
     }
     c->used = s_frame;
+    if (!s_cube_early_preparing) {
+        c->sampled = 1;
+        c->sampled_frame = s_frame;
+        if (c->early_pending) {
+            s_cube_early_hits++;
+            c->early_pending = 0;
+        }
+    }
     for (f = 0; f < 6; f++) {
         VkSurf *sf = faces[f];
         VkImageBlit bl;
         if (!sf || (c->src[f] == sf && c->gen[f] == sf->gen))
             continue;
+        color_ready(sf);
         if (!copied) {
             end_rendering();
+            cube_query = gpu_cube_profile_begin(&s_f->gpu_cube, s_cb,
+                s_f->gpu_queries, s_gpu_profile, s_gpu_cube_profile);
             barrier_all();
             copied = 1;
         }
@@ -1374,17 +1720,73 @@ static VkImageView cube_from_surfaces(uint32_t va, uint32_t w, uint32_t h, uint3
         bl.dstOffsets[1].x = (int32_t)size;
         bl.dstOffsets[1].y = (int32_t)size;
         bl.dstOffsets[1].z = 1;
+        if (s_f->gpu_queries) s_f->gpu_blits++;
         vkCmdBlitImage(s_cb, sf->image, VK_IMAGE_LAYOUT_GENERAL, c->image,
                        VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_LINEAR);
+        if (s_gpu_cube_profile && s_f->gpu_queries) s_f->gpu_cube.faces++;
         c->src[f] = sf;
         c->gen[f] = sf->gen;
     }
     if (copied) {
-        if (c->levels > 1)
+        gpu_cube_profile_stamp(&s_f->gpu_cube, s_cb, s_f->gpu_queries, cube_query, 1);
+        if (s_cube_early_preparing) {
+            s_cube_early_builds++;
+            c->early_frame = s_frame;
+            c->early_pending = 1;
+        } else {
+            s_cube_lazy_builds++;
+            if (c->early_frame == s_frame && c->early_frame)
+                s_cube_early_fallbacks++;
+        }
+        if (c->levels > 1) {
             gen_mips(c->image, size, size, c->levels, 6);
+            if (s_gpu_cube_profile && s_f->gpu_queries)
+                s_f->gpu_cube.mip_blits += c->levels - 1;
+        }
         barrier_all();
+        gpu_cube_profile_stamp(&s_f->gpu_cube, s_cb, s_f->gpu_queries, cube_query, 2);
     }
     return c->view;
+}
+
+/* Car reflections on/off at run time, for a game option (NFSU2: Options ->
+ * Video). Read on the executor thread at every cube stage bind. */
+volatile int nv2a_vk_cube_maps = 1;
+
+#include "nv2a_vk_cube_early.h"
+
+static int cube_early_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *value = getenv("RECOMP_VK_CUBE_EARLY");
+#ifdef __ANDROID__
+        char property[PROP_VALUE_MAX] = {0};
+        if (!value && __system_property_get("debug.nfsu.cube_early", property) > 0)
+            value = property;
+#endif
+        const char *cube = getenv("RECOMP_VK_CUBE");
+        enabled = cube_early_config_enabled(value, cube);
+        NFS_LOG_INFO("graphics", "[VKCUBE] early assembly=%d\n", enabled);
+    }
+    return enabled;
+}
+
+static void cube_prepare_transition(VkSurf *next)
+{
+    if (!cube_early_enabled() || !nv2a_vk_cube_maps || !s_in_render || s_rt == next)
+        return;
+    /* Capture the old target before assembly ends rendering. No speculative
+     * guest command execution; fallback still checks generations on sampling. */
+    VkSurf *previous = s_rt;
+    for (int i = 0; i < VK_MAX_CUBE; i++) {
+        VkCube *c = &s_cube[i];
+        VkSurf *faces[6];
+        if (!cube_early_faces(c, previous, next, faces)) continue;
+        s_cube_early_preparing = 1;
+        cube_from_surfaces(c->va, c->w, c->h, c->face, faces);
+        s_cube_early_preparing = 0;
+    }
 }
 
 /* Samplers: wrap u, wrap v, mag, min, mipmapped. */
@@ -1448,10 +1850,6 @@ static void rt_scale(uint32_t w, uint32_t h, uint32_t sw, uint32_t sh,
     if (w < lw) scale[0] *= (float)w / (float)lw;
     if (h < lh) scale[1] *= (float)h / (float)lh;
 }
-
-/* Car reflections on/off at run time, for a game option (NFSU2: Options ->
- * Video). Read on the executor thread at every cube stage bind. */
-volatile int nv2a_vk_cube_maps = 1;
 
 /* Stage i: its image view (a surface or a cached texture), sampler and
  * texcoord scale. Records uploads, so call it outside rendering or accept
@@ -1522,21 +1920,22 @@ static void bind_stage(const uint32_t *regs, int i, float scale[2], VkDescriptor
                 dyn_cube = 1;
             } else {
                 uint32_t texs = s_hz_texs;
-                uint64_t t0 = hz_now();
+                uint64_t t0 = s_hitch_timing ? hz_now() : 0;
                 out->imageView = tex_get(va, color, w, h, 0, face, levels);
-                if (s_hz_texs != texs)
+                if (t0 && s_hz_texs != texs)
                     s_hz_tex_ns += hz_now() - t0;
             }
         }
     } else if (rt) {
+        color_ready(rt);
         out->imageView = rt->view;
         *sampled = rt;
         rt_scale(w, h, rt->w, rt->h, rt->aa_sx, rt->aa_sy, scale);
     } else {
         uint32_t texs = s_hz_texs;
-        uint64_t t0 = hz_now();
+        uint64_t t0 = s_hitch_timing ? hz_now() : 0;
         out->imageView = tex_get(va, color, w, h, pitch, 0, levels);
-        if (s_hz_texs != texs)
+        if (t0 && s_hz_texs != texs)
             s_hz_tex_ns += hz_now() - t0;
     }
     addr = regs[base + 2];
@@ -1567,7 +1966,8 @@ static VkPipelineCache       s_pcache;
 typedef struct {
     uint64_t   vkey;
     Nv2aPshKey pkey;
-    VkShaderModule vs, fs;
+    VkShaderModule vs, fs, fs_compact;
+    int compact_attempted;
     uint32_t   used;
     uint32_t   hash;
     int        next;
@@ -1922,6 +2322,7 @@ static VkProg *prog_get(const Nv2aRawBatch *b, const Nv2aPshKey *pk)
         pipes_forget_prog((int)(p - s_prog));
         vkDestroyShaderModule(s_dev, p->vs, NULL);
         vkDestroyShaderModule(s_dev, p->fs, NULL);
+        if (p->fs_compact) vkDestroyShaderModule(s_dev, p->fs_compact, NULL);
         s_prog_live--;
     }
     memset(p, 0, sizeof *p);
@@ -1960,10 +2361,12 @@ static VkProg *prog_get(const Nv2aRawBatch *b, const Nv2aPshKey *pk)
     return p;
 }
 
+#include "nv2a_vk_zero_source.h"
 typedef struct {
     int      prog;
     uint32_t blend, bsrc, bdst, beq, cmask, depth, topo;
 #ifdef __ANDROID__
+    uint32_t alpha_test, zero_source, compact; /* fragment specialization constants, VkBool32 */
     uint32_t state[11], strides[16], formats[16];
 #endif
 } PipeKey;
@@ -2071,8 +2474,9 @@ static void pipe_rec_append(const PipeKey *k)
 #ifdef __ANDROID__
 static VkCompareOp cmp_op(uint32_t v, uint32_t dflt);
 static VkStencilOp stencil_op(uint32_t v);
-static VkVertexInputBindingDescription android_bindings[16];
-static VkVertexInputAttributeDescription android_attributes[16];
+/* Android bakes vertex formats/strides into PipeKey, not dynamic state. */
+static uint32_t android_vertex_strides[16];
+static VkFormat android_vertex_formats[16];
 #endif
 static VkPipeline pipe_get(const PipeKey *k)
 {
@@ -2119,7 +2523,26 @@ static VkPipeline pipe_get(const PipeKey *k)
     st[0].pName = "main";
     st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     st[1].module = p->fs;
+#ifdef __ANDROID__
+    if (k->compact) {
+        if (!p->compact_attempted) {
+            char source[4096];
+            p->compact_attempted = 1;
+            int bytes = nv2a_gl_psh_compact(&p->pkey, source, sizeof source);
+            if (bytes >= 0) p->fs_compact = compile(GLSLANG_STAGE_FRAGMENT, source);
+            NFS_LOG_INFO("graphics", "[VKCOMPACT] prog=%d bytes=%d compiled=%d\n",
+                k->prog, bytes, p->fs_compact != VK_NULL_HANDLE);
+        }
+        if (p->fs_compact) st[1].module = p->fs_compact;
+    }
+#endif
     st[1].pName = "main";
+#ifdef __ANDROID__
+    VkBool32 specialization_values[2] = {k->alpha_test, k->zero_source};
+    VkSpecializationMapEntry entries[2] = {{0, 0, sizeof(VkBool32)}, {1, sizeof(VkBool32), sizeof(VkBool32)}};
+    VkSpecializationInfo specialization = {2, entries, sizeof specialization_values, specialization_values};
+    st[1].pSpecializationInfo = &specialization;
+#endif
     ia.topology = k->topo == 0 ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST
                 : k->topo == 1 ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST
                                : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -2170,7 +2593,7 @@ static VkPipeline pipe_get(const PipeKey *k)
     ds.front.compareOp = cmp_op(k->state[10], 0x207);
     ds.back = ds.front;
     dy.dynamicStateCount = 6;
-    ci.renderPass = android_render_pass(cfmt, k->depth, 0);
+    ci.renderPass = android_render_pass(cfmt, k->depth, 0, 0);
 #else
     ci.pNext = &rci;
 #endif
@@ -2358,18 +2781,30 @@ static int create_swapchain(void)
     if (caps.maxImageCount && ci.minImageCount > caps.maxImageCount)
         ci.minImageCount = caps.maxImageCount;
     ci.imageFormat = s_sc_format;
-    ci.imageExtent = s_sc_extent;
+    s_sc_logical_extent = s_sc_extent;
+    s_sc_rotation = 0;
     ci.imageArrayLayers = 1;
     ci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     ci.preTransform = caps.currentTransform;
 #ifdef __ANDROID__
-    /* The renderer produces upright landscape frames. Declaring the panel's
-     * rotation as already applied makes Android rotate them a second time. */
+    /* Legacy output is upright landscape. Native pre-rotation must also
+     * rotate the pixels in the existing final pass, not only this flag. */
     if (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
         ci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
-    NFS_LOG_DEBUG("graphics", "  [VK] Android surface transform: current=%u, supported=%u, selected=%u\n",
-        caps.currentTransform, caps.supportedTransforms, ci.preTransform);
+    if (s_android_prerotate < 0) {
+        char property[PROP_VALUE_MAX] = {0};
+        __system_property_get("debug.nfsu.prerotate", property);
+        s_android_prerotate = present_rotation_requested(property);
+    }
+    if (s_android_prerotate && !s_android_prerotate_failed
+        && (caps.supportedTransforms & caps.currentTransform)
+        && (caps.currentTransform == VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR || present_rotation(caps.currentTransform))) {
+        ci.preTransform = caps.currentTransform;
+        s_sc_rotation = present_rotation(caps.currentTransform);
+        s_sc_extent = present_physical_extent(s_sc_logical_extent, s_sc_rotation);
+    }
 #endif
+    ci.imageExtent = s_sc_extent;
     ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     ci.presentMode = mode;
     ci.clipped = VK_TRUE;
@@ -2377,11 +2812,29 @@ static int create_swapchain(void)
     {
         VkSwapchainKHR sc;
         result = vkCreateSwapchainKHR(s_dev, &ci, NULL, &sc);
+#ifdef __ANDROID__
+        if (result != VK_SUCCESS && s_sc_rotation) {
+            NFS_LOG_WARN("graphics", "[VKROT] swapchain failed=%d; restoring legacy presentation\n", result);
+            s_android_prerotate_failed = 1;
+            s_sc_rotation = 0;
+            s_sc_extent = s_sc_logical_extent;
+            ci.imageExtent = s_sc_extent;
+            ci.preTransform = caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+                ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform;
+            /* Even a failed creation can retire oldSwapchain. The Android
+             * rebuild loop releases the old surface/chain before retrying. */
+            if (s_swapchain) return 0;
+            result = vkCreateSwapchainKHR(s_dev, &ci, NULL, &sc);
+        }
+#endif
         if (result != VK_SUCCESS) {
             NFS_LOG_ERROR("graphics", "  [VK] " "swapchain creation failed: %d\n", result);
             return 0;
         }
         for (i = 0; i < NV2A_VK_MAX_SC_IMAGES; i++) {
+#ifdef __ANDROID__
+            android_framebuffer_retire_view(s_sc_views[i], NULL);
+#endif
             if (s_sc_views[i]) vkDestroyImageView(s_dev, s_sc_views[i], NULL);
             s_sc_views[i] = VK_NULL_HANDLE;
 #ifdef __ANDROID__
@@ -2427,6 +2880,15 @@ static int create_swapchain(void)
     }
     NFS_LOG_DEBUG("graphics", "  [VK] swapchain %ux%u, %u images, format %d, present mode %d\n",
             s_sc_extent.width, s_sc_extent.height, s_sc_count, s_sc_format, mode);
+#ifdef __ANDROID__
+    NFS_LOG_INFO("graphics", "[VKROT] requested=%d failed=%d current=%u selected=%u rotation=%u logical=%ux%u buffer=%ux%u\n",
+        s_android_prerotate, s_android_prerotate_failed, caps.currentTransform, ci.preTransform, s_sc_rotation,
+        s_sc_logical_extent.width, s_sc_logical_extent.height, s_sc_extent.width, s_sc_extent.height);
+    xbox_video_set_output_size(s_sc_logical_extent.width, s_sc_logical_extent.height);
+    NFS_LOG_INFO("graphics", "[WIDE] adaptive=%d output=%ux%u aspect=%.6f\n",
+        xbox_video_adaptive_widescreen(), s_sc_logical_extent.width, s_sc_logical_extent.height,
+        xbox_video_output_aspect());
+#endif
     return 1;
 }
 
@@ -2453,6 +2915,7 @@ static void android_release_presentation(void)
     uint32_t i;
     android_presentation_idle();
     for (i = 0; i < NV2A_VK_MAX_SC_IMAGES; i++) {
+        android_framebuffer_retire_view(s_sc_views[i], NULL);
         if (s_sc_views[i]) vkDestroyImageView(s_dev, s_sc_views[i], NULL);
         s_sc_views[i] = VK_NULL_HANDLE;
         if (s_sc_rendered[i]) vkDestroySemaphore(s_dev, s_sc_rendered[i], NULL);
@@ -2548,6 +3011,10 @@ static int ready(void)
         return s_state > 0;
     s_state = -1;
     s_trace = getenv("RECOMP_GL_TRACE") != NULL;
+#ifdef NFSU_USE_ZLOG
+    /* The Android log level is configured before the renderer starts. */
+    s_hitch_timing = nfs_log_enabled("graphics", NFS_LOG_LEVEL_DEBUG);
+#endif
     {
         const char *e = getenv("RECOMP_VK_TRACE");
         s_vtrace = e ? atoi(e) : 0;
@@ -2622,8 +3089,19 @@ static int ready(void)
     vkGetPhysicalDeviceProperties(s_pd, &pp);
     NFS_LOG_INFO("graphics", "  [VK] %s, Vulkan %u.%u.%u\n", pp.deviceName, VK_API_VERSION_MAJOR(pp.apiVersion),
             VK_API_VERSION_MINOR(pp.apiVersion), VK_API_VERSION_PATCH(pp.apiVersion));
+    s_gpu_period = pp.limits.timestampPeriod;
     s_ubo_align = pp.limits.minUniformBufferOffsetAlignment;
     s_ubo_range = pp.limits.maxUniformBufferRange;
+#ifdef __ANDROID__
+    {
+        char property[PROP_VALUE_MAX] = {0};
+        __system_property_get("debug.nfsu.dynamic_desc", property);
+        int requested = !strcmp(property, "1");
+        s_android_dynamic_descriptors = requested && pp.limits.maxDescriptorSetUniformBuffersDynamic >= 3;
+        NFS_LOG_INFO("graphics", "[VKDYN] requested=%d dynamic_limit=%u active=%d (startup only)\n",
+            requested, pp.limits.maxDescriptorSetUniformBuffersDynamic, s_android_dynamic_descriptors);
+    }
+#endif
     {
         const char *e = getenv("RECOMP_GL_SCALE");
         double k = e ? strtod(e, NULL) : 1.0;
@@ -2712,6 +3190,30 @@ static int ready(void)
     }
 #endif
 
+    {
+        const char *profile = getenv("RECOMP_VK_GPU_PROFILE");
+#ifdef __ANDROID__
+        char property[PROP_VALUE_MAX];
+        if (!profile && __system_property_get("debug.nfsu.gpu_profile", property) > 0)
+            profile = property;
+#endif
+        s_gpu_bits = qf[s_qfam].timestampValidBits;
+        s_gpu_profile = 0;
+        if (profile && s_gpu_bits && s_gpu_period > 0) {
+            if (!strcmp(profile, "1")) s_gpu_profile = 1;
+            if (!strcmp(profile, "2")) s_gpu_profile = 2;
+        }
+        const char *cube_profile = getenv("RECOMP_VK_CUBE_PROFILE");
+#ifdef __ANDROID__
+        char cube_property[PROP_VALUE_MAX] = {0};
+        if (!cube_profile && __system_property_get("debug.nfsu.cube_profile", cube_property) > 0)
+            cube_profile = cube_property;
+#endif
+        s_gpu_cube_profile = s_gpu_profile == 1 && cube_profile && !strcmp(cube_profile, "1");
+        NFS_LOG_INFO("graphics", "[GPU] timestamps=%d valid_bits=%u period_ns=%g mode=%d pass_timestamps=%d cube_timestamps=%d\n",
+            s_gpu_profile != 0, s_gpu_bits, (double)s_gpu_period,
+            s_gpu_profile, s_gpu_profile == 1, s_gpu_cube_profile);
+    }
     qci.queueFamilyIndex = s_qfam;
     qci.queueCount = 1;
     qci.pQueuePriorities = &prio;
@@ -2727,7 +3229,14 @@ static int ready(void)
     f2.features.samplerAnisotropy = s_aniso > 1.0f ? VK_TRUE : VK_FALSE;
     if (!s_headless)
         dext[ndext++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
-#ifndef __ANDROID__
+#ifdef __ANDROID__
+    uint32_t push_limit = 0;
+    int push_requested = android_push_requested();
+    int push_supported = android_push_supported(s_pd, &push_limit);
+    s_android_native_push = push_requested && push_supported && !s_android_dynamic_descriptors;
+    if (s_android_native_push)
+        dext[ndext++] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
+#else
     dext[ndext++] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
     dext[ndext++] = VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME;
 #endif
@@ -2737,7 +3246,17 @@ static int ready(void)
     dci.enabledExtensionCount = ndext;
     dci.ppEnabledExtensionNames = dext;
     (void)feds;
-    if (vkCreateDevice(s_pd, &dci, NULL, &s_dev) != VK_SUCCESS) {
+    VkResult device_result = vkCreateDevice(s_pd, &dci, NULL, &s_dev);
+#ifdef __ANDROID__
+    if (device_result != VK_SUCCESS && s_android_native_push) {
+        NFS_LOG_WARN("graphics", "[VKDESC] native device creation failed (%d); retrying fallback\n", device_result);
+        /* On Android the optional push extension was appended last. */
+        dci.enabledExtensionCount = --ndext;
+        s_android_native_push = 0;
+        device_result = vkCreateDevice(s_pd, &dci, NULL, &s_dev);
+    }
+#endif
+    if (device_result != VK_SUCCESS) {
         NFS_LOG_ERROR("graphics", "  [VK] " "vkCreateDevice failed (needs push descriptors, dynamic vertex input, Vulkan 1.3)\n");
         return 0;
     }
@@ -2745,6 +3264,26 @@ static int ready(void)
 #define GET(p, name) p = (void *)vkGetDeviceProcAddr(s_dev, name); if (!p) { NFS_LOG_ERROR("graphics", "missing %s\n", name); return 0; }
 #ifdef __ANDROID__
     p_push_desc = android_push_descriptors;
+    if (s_android_dynamic_descriptors) p_push_desc = android_dynamic_descriptors;
+    if (s_android_native_push) {
+        PFN_vkCmdPushDescriptorSetKHR native_push =
+            (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(s_dev, "vkCmdPushDescriptorSetKHR");
+        if (native_push) p_push_desc = native_push;
+        else {
+            s_android_native_push = 0;
+            NFS_LOG_WARN("graphics", "[VKDESC] native function missing; retaining descriptor-set fallback\n");
+        }
+    }
+    NFS_LOG_INFO("graphics", "[VKDESC] requested=%d supported=%d max_push=%u native=%d\n",
+        push_requested, push_supported, push_limit, s_android_native_push);
+    int reuse_requested = android_descriptor_reuse_requested();
+    s_android_descriptor_reuse = reuse_requested && !s_android_dynamic_descriptors && !s_android_native_push;
+    NFS_LOG_INFO("graphics", "[VKSET] requested=%d active=%d (startup only)\n",
+        reuse_requested, s_android_descriptor_reuse);
+    int contents_requested = android_descriptor_contents_requested();
+    s_android_descriptor_contents = s_android_descriptor_reuse ? contents_requested : 0;
+    NFS_LOG_INFO("graphics", "[VKCONT] requested=%d active=%d (startup only)\n",
+        contents_requested, s_android_descriptor_contents);
     p_begin_rendering = android_begin_rendering;
     p_end_rendering = android_end_rendering;
 #else
@@ -2779,10 +3318,16 @@ static int ready(void)
             b[i].descriptorCount = 1;
             b[i].descriptorType = i < 2 || i == 6 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
                                                   : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+#ifdef __ANDROID__
+            if (s_android_dynamic_descriptors && (i < 2 || i == 6))
+                b[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+#endif
             b[i].stageFlags = i == 0 || i == 6 ? VK_SHADER_STAGE_VERTEX_BIT
                                                : VK_SHADER_STAGE_FRAGMENT_BIT;
         }
-        #ifndef __ANDROID__
+#ifdef __ANDROID__
+        lci.flags = android_descriptor_layout_flags();
+#else
         lci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
 #endif
         lci.bindingCount = 7;
@@ -2825,6 +3370,15 @@ static int ready(void)
         cai.commandBufferCount = VK_CBS;
         if (vkAllocateCommandBuffers(s_dev, &cai, f->cbs) != VK_SUCCESS)
             return 0;
+        if (s_gpu_profile) {
+            VkQueryPoolCreateInfo qi = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+            qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            qi.queryCount = gpu_timestamp_query_count(s_gpu_profile, s_gpu_cube_profile);
+            if (vkCreateQueryPool(s_dev, &qi, NULL, &f->gpu_queries) != VK_SUCCESS) {
+                f->gpu_queries = VK_NULL_HANDLE;
+                NFS_LOG_WARN("graphics", "[GPU] timestamp pool unavailable\n");
+            }
+        }
         vkCreateFence(s_dev, &fci, NULL, &f->fence);
         vkCreateSemaphore(s_dev, &sci, NULL, &f->acquired);
 #ifndef __ANDROID__
@@ -2908,15 +3462,44 @@ typedef struct {
 } DynState;
 static DynState s_dyn;
 
+#ifdef __ANDROID__
+#include "nv2a_vk_dynamic_state.h"
+static uint64_t s_android_state_draws, s_android_state_emitted, s_android_state_redundant;
+
+/* Live comparison; both modes count redundant effective values. Disabled
+ * retains the original four commands on every draw. No per-draw clocks. */
+static int android_state_cache_enabled(void)
+{
+    static int enabled = -1;
+    static uint32_t checked;
+    if (enabled < 0 || s_frame - checked >= 300) {
+        char property[PROP_VALUE_MAX] = {0};
+        const char *value = getenv("RECOMP_VK_STATE_CACHE");
+        if (!value && __system_property_get("debug.nfsu.state_cache", property) > 0)
+            value = property;
+        int next = !value || !*value || !strcmp(value, "1");
+        NFS_LOG_INFO("performance", "[VKSTATE] cache=%d next_cache=%d frame=%u draws=%llu requested=%llu emitted=%llu redundant=%llu\n",
+            enabled < 0 ? next : enabled, next, s_frame,
+            (unsigned long long)s_android_state_draws,
+            (unsigned long long)(s_android_state_draws * 4),
+            (unsigned long long)s_android_state_emitted,
+            (unsigned long long)s_android_state_redundant);
+        if (enabled != next) s_dyn_valid = 0;
+        enabled = next;
+        checked = s_frame;
+        s_android_state_draws = s_android_state_emitted = s_android_state_redundant = 0;
+    }
+    return enabled;
+}
+#endif
+
 static void apply_dynamic(const uint32_t *r, int has_depth, VkPrimitiveTopology topo)
 {
 #ifdef __ANDROID__
-    float bc[4];
-    argb_vec4(r[0x34C / 4], bc);
-    vkCmdSetBlendConstants(s_cb, bc);
-    vkCmdSetStencilCompareMask(s_cb, VK_STENCIL_FACE_FRONT_AND_BACK, r[0x36C / 4] & 255);
-    vkCmdSetStencilWriteMask(s_cb, VK_STENCIL_FACE_FRONT_AND_BACK, r[0x360 / 4] & 255);
-    vkCmdSetStencilReference(s_cb, VK_STENCIL_FACE_FRONT_AND_BACK, r[0x368 / 4] & 255);
+    VkDynamicStateWrites writes = android_apply_dynamic(r, android_state_cache_enabled());
+    s_android_state_draws++;
+    s_android_state_emitted += dynamic_state_write_count(writes.emitted);
+    s_android_state_redundant += 4 - dynamic_state_write_count(writes.needed);
     return;
 #endif
     DynState d;
@@ -2996,6 +3579,40 @@ static uint32_t zmax_of(const uint32_t *r)
 }
 
 /* NV097 primitive -> Vulkan topology and (possibly rewritten) indices. */
+#ifdef __ANDROID__
+static int index_fuse_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        char property[PROP_VALUE_MAX] = {0};
+        const char *value = getenv("RECOMP_VK_INDEX_FUSE");
+        if (!value && __system_property_get("debug.nfsu.index_fuse", property) > 0)
+            value = property;
+        enabled = !value || !*value || !strcmp(value, "1");
+        NFS_LOG_INFO("graphics", "[VKIDX] fused=%d (startup only)\n", enabled);
+    }
+    return enabled;
+}
+
+static int index_stats_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        char property[PROP_VALUE_MAX] = {0};
+        const char *value = getenv("RECOMP_VK_INDEX_STATS");
+        if (!value && __system_property_get("debug.nfsu.index_stats", property) > 0)
+            value = property;
+        enabled = value && !strcmp(value, "1");
+    }
+    return enabled;
+}
+static struct {
+    uint64_t uploads16, uploads32, source_indices, written_indices, upload_bytes;
+    uint64_t nonzero_base_indices, expansion_bytes_avoided;
+} s_index_stats;
+#include "nv2a_vk_indices.h"
+#endif
+
 static uint32_t *s_prim_idx;
 static size_t    s_prim_cap;
 
@@ -3046,6 +3663,25 @@ static int prim_indices(const Nv2aRawBatch *b, const uint32_t **idx, uint32_t *n
 }
 
 /* ── Vertices ─────────────────────────────────────────────────────── */
+
+#ifdef __ANDROID__
+/* Startup-only: 0 original, 1 reuse, 2 measure reuse opportunities while
+ * retaining every original upload/bind. Reuse is enabled by default. */
+static int vertex_cache_mode(void)
+{
+    static int mode = -1;
+    if (mode < 0) {
+        char property[PROP_VALUE_MAX] = {0};
+        const char *value = getenv("RECOMP_VK_VERTEX_CACHE");
+        if (!value && __system_property_get("debug.nfsu.vertex_cache", property) > 0)
+            value = property;
+        mode = !value || !*value || !strcmp(value, "1") ? 1 : !strcmp(value, "2") ? 2 : 0;
+        NFS_LOG_INFO("graphics", "[VKVTX] mode=%d (0 original, 1 reuse, 2 measure; startup only)\n", mode);
+    }
+    return mode;
+}
+#include "nv2a_vk_vertex_cache.h"
+#endif
 
 typedef struct { const uint8_t *lo, *hi; VkDeviceSize at; } VRun;
 
@@ -3183,11 +3819,17 @@ static int upload_vertices(const Nv2aRawBatch *b)
     VkDeviceSize bytes = 0, pack_at, const_at, at;
     VkFormat fmt[NV2A_RAW_ATTRS];
     uint8_t *dst;
+#ifndef __ANDROID__
     VkVertexInputBindingDescription2EXT bind[NV2A_RAW_ATTRS];
     VkVertexInputAttributeDescription2EXT attr[NV2A_RAW_ATTRS];
+#endif
     VkBuffer bufs[NV2A_RAW_ATTRS];
     VkDeviceSize offs[NV2A_RAW_ATTRS];
     void *map;
+#ifdef __ANDROID__
+    VkVertexUploadLookup lookup;
+    int cache_mode, cache_eligible;
+#endif
 
     if (!nv)
         return 0;
@@ -3207,6 +3849,37 @@ static int upload_vertices(const Nv2aRawBatch *b)
         run[i].at = bytes;
         bytes += ((VkDeviceSize)(run[i].hi - run[i].lo) + 15) & ~(VkDeviceSize)15;
     }
+#ifdef __ANDROID__
+    cache_mode = vertex_cache_mode();
+    cache_eligible = vertex_cache_lookup(b, direct, conv, bytes, cache_mode, &lookup);
+    if (s_draw_audit) {
+        s_draw_audit_copied = 0;
+        s_draw_audit_vertices = 0;
+        s_draw_audit_direct_only = !conv;
+        for (i = 0; i < nrun; i++)
+            s_draw_audit_copied += (size_t)(run[i].hi - run[i].lo);
+        if (nrun) {
+            const uint32_t shape[] = { nv, direct };
+            uint64_t hash = draw_audit_hash(14695981039346656037ull, shape, sizeof shape);
+            for (i = 0; i < nrun; i++)
+                hash = draw_audit_hash(hash, run[i].lo, (size_t)(run[i].hi - run[i].lo));
+            for (a = 0; a < NV2A_RAW_ATTRS; a++) {
+                if (!(direct & (1u << a))) continue;
+                const uint64_t attr[] = {
+                    (uint32_t)of_run[a], b->direct[a].ptr - run[of_run[a]].lo,
+                    b->direct[a].stride, fmt[a]
+                };
+                hash = draw_audit_hash(hash, attr, sizeof attr);
+            }
+            s_draw_audit_vertices = hash;
+        }
+    }
+    if (cache_eligible && lookup.hit && cache_mode == 1) {
+        if (s_draw_audit) s_draw_audit_copied = 0;
+        vertex_cache_reuse(&lookup);
+        return 1;
+    }
+#endif
     for (a = 0; a < NV2A_RAW_ATTRS; a++)
         if (conv & (1u << a))
             slot[np++] = a;
@@ -3234,6 +3907,9 @@ static int upload_vertices(const Nv2aRawBatch *b)
     memcpy(dst + const_at, b->attr_const, NV2A_RAW_ATTRS * 16);
 
     for (a = 0; a < NV2A_RAW_ATTRS; a++) {
+        uint32_t stride;
+        VkFormat format;
+#ifndef __ANDROID__
         memset(&bind[a], 0, sizeof bind[a]);
         memset(&attr[a], 0, sizeof attr[a]);
         bind[a].sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT;
@@ -3243,23 +3919,32 @@ static int upload_vertices(const Nv2aRawBatch *b)
         attr[a].sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT;
         attr[a].location = a;
         attr[a].binding = a;
+#endif
         bufs[a] = s_f->ring;
         if (direct & (1u << a)) {
-            bind[a].stride = b->direct[a].stride;
-            attr[a].format = fmt[a];
+            stride = b->direct[a].stride;
+            format = fmt[a];
             offs[a] = at + run[of_run[a]].at + (VkDeviceSize)(b->direct[a].ptr - run[of_run[a]].lo);
         } else if (conv & (1u << a)) {
             for (i = 0; i < np && slot[i] != a; i++) { }
-            bind[a].stride = np * 16;
-            attr[a].format = VK_FORMAT_R32G32B32A32_SFLOAT;
+            stride = np * 16;
+            format = VK_FORMAT_R32G32B32A32_SFLOAT;
             offs[a] = at + pack_at + i * 16;
         } else {
             /* Absent: the title's SET_VERTEX_DATA* value, stride 0. */
-            bind[a].stride = 0;
-            attr[a].format = VK_FORMAT_R32G32B32A32_SFLOAT;
+            stride = 0;
+            format = VK_FORMAT_R32G32B32A32_SFLOAT;
             offs[a] = at + const_at + a * 16;
         }
+#ifdef __ANDROID__
+        android_vertex_strides[a] = stride;
+        android_vertex_formats[a] = format;
+#else
+        bind[a].stride = stride;
+        attr[a].format = format;
+#endif
     }
+#ifndef __ANDROID__
     {
         /* Vertex input is dynamic state: re-send it only when it changed
          * (or the command buffer is new) -- consecutive draws of a mesh type
@@ -3269,25 +3954,30 @@ static int upload_vertices(const Nv2aRawBatch *b)
         static uint32_t last_gen;
         if (last_gen != s_cb_gen || memcmp(bind, last_bind, sizeof bind)
             || memcmp(attr, last_attr, sizeof attr)) {
-#ifdef __ANDROID__
-            for (a = 0; a < NV2A_RAW_ATTRS; a++) {
-                android_bindings[a] = (VkVertexInputBindingDescription){a, bind[a].stride, VK_VERTEX_INPUT_RATE_VERTEX};
-                android_attributes[a] = (VkVertexInputAttributeDescription){a, a, attr[a].format, 0};
-            }
-#else
             p_vertex_input(s_cb, NV2A_RAW_ATTRS, bind, NV2A_RAW_ATTRS, attr);
-#endif
             memcpy(last_bind, bind, sizeof bind);
             memcpy(last_attr, attr, sizeof attr);
             last_gen = s_cb_gen;
         }
     }
+#endif
+#ifdef __ANDROID__
+    /* Mali accepts all bindings in one call. This ordinary upload has new
+     * offsets; cache hits above may retain the preceding vertex bindings. */
+    vkCmdBindVertexBuffers(s_cb, 0, NV2A_RAW_ATTRS, bufs, offs);
+    if (cache_mode) {
+        VkDeviceSize copied = (VkDeviceSize)nv * np * 16 + NV2A_RAW_ATTRS * 16;
+        for (i = 0; i < nrun; i++) copied += (VkDeviceSize)(run[i].hi - run[i].lo);
+        vertex_cache_record(b, cache_mode, cache_eligible, &lookup, offs, copied);
+    }
+#else
     /* Eight at a time: Mesa's common entry point copies the arrays through
      * STACK_ARRAY, which mallocs above 8 elements (~3.6% of the executor
      * on the console in malloc/free). */
     vkCmdBindVertexBuffers(s_cb, 0, NV2A_RAW_ATTRS / 2, bufs, offs);
     vkCmdBindVertexBuffers(s_cb, NV2A_RAW_ATTRS / 2, NV2A_RAW_ATTRS - NV2A_RAW_ATTRS / 2,
                            bufs + NV2A_RAW_ATTRS / 2, offs + NV2A_RAW_ATTRS / 2);
+#endif
     return 1;
 }
 
@@ -3312,6 +4002,8 @@ typedef struct {
     float aref;
     float pad[2];
 } FsBlock;
+
+#include "nv2a_vk_uniforms.h"
 
 /* ── Instancing ───────────────────────────────────────────────────────
  *
@@ -3343,26 +4035,48 @@ static uint32_t s_st_reg_scans;
 /* Did a register a draw depends on change since the last draw? */
 static int regs_changed(const uint32_t *r)
 {
+    /* NOP, BEGIN_END, draw data, semaphore and load slots. */
+#define REG_WORD_BIT(method) (1u << (((method) % 64u) / 4u))
+    static const uint16_t ignored_words[0x2000 / 64] = {
+        [0x0100 / 64] = REG_WORD_BIT(0x0100),
+        [0x17FC / 64] = REG_WORD_BIT(0x17FC),
+        [0x1800 / 64] = 0x00FFu,
+        [0x1D6C / 64] = REG_WORD_BIT(0x1D6C) | REG_WORD_BIT(0x1D70),
+        [0x1E9C / 64] = REG_WORD_BIT(0x1E9C) | REG_WORD_BIT(0x1EA4),
+    };
+#undef REG_WORD_BIT
     uint8_t *dirty = nv2a_pb_reg_dirty();
-    uint32_t blk, w;
     int changed = 0;
     s_st_reg_scans++;
 
-    for (blk = 0; blk < 0x2000 / 64; blk++) {
-        if (!dirty[blk])
-            continue;
-        dirty[blk] = 0;
-        if (blk >= 0xB00 / 64 && blk < 0xC00 / 64)
-            continue;                           /* program / constant uploads */
-        for (w = blk * 16; w < blk * 16 + 16; w++) {
-            uint32_t m = w * 4;
-            if (r[w] == s_regs_seen[w])
-                continue;
-            s_regs_seen[w] = r[w];
-            if (m == 0x0100 || m == 0x17FC || (m >= 0x1800 && m < 0x1820)
-             || m == 0x1D6C || m == 0x1D70 || m == 0x1E9C || m == 0x1EA4)
-                continue;                       /* NOP, BEGIN_END, draw data, semaphore, load slots */
-            changed = 1;
+    for (uint32_t first = 0; first < sizeof ignored_words / sizeof ignored_words[0]; first += 8) {
+        uint64_t group;
+        memcpy(&group, dirty + first, sizeof group);
+        if (!group) continue;
+
+        for (uint32_t blk = first; blk < first + 8; blk++) {
+            if (!dirty[blk]) continue;
+            dirty[blk] = 0;
+            if (blk >= 0xB00 / 64 && blk < 0xC00 / 64)
+                continue;                       /* program / constant uploads */
+
+            const uint32_t *current = r + blk * 16;
+            uint32_t *previous = s_regs_seen + blk * 16;
+            if (!changed) {
+                uint16_t ignored = ignored_words[blk];
+                if (!ignored) {
+                    changed = memcmp(current, previous, 64) != 0;
+                } else {
+                    for (uint32_t w = 0; w < 16; w++) {
+                        if (!(ignored & (1u << w)) && current[w] != previous[w]) {
+                            changed = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            /* Refresh every dirty block even after finding a difference. */
+            memcpy(previous, current, 64);
         }
     }
     return changed;
@@ -3371,20 +4085,104 @@ static int regs_changed(const uint32_t *r)
 static struct {
     int          on;                        /* a draw is held */
     uint32_t     n, count, max;             /* index count, instances so far, room */
+    int          compact_eligible, compact_selected;
     VkDeviceSize cat;                       /* first instance's constants */
     uint32_t     cb_gen;
-    uint32_t     prim, vertex_count, index_count;
+    uint32_t     prim, vertex_count, index_count, index_base;
     uint16_t     attr_present, attr_direct;
     uint32_t     vp_prog_gen, attr_const_gen, vtx_epoch, color_va, zeta_va;
     uint32_t     tex_va[4], pal_va[4];
     float        aa_sx, aa_sy;
     Nv2aSurface  surface;
+#ifdef __ANDROID__
+    unsigned     scene_scope;
+    uint32_t     scene_ring_gen, scene_fp_mode;
+    float        scene_composite[16], scene_vp_offset[4];
+#endif
     struct { const uint8_t *ptr; uint32_t type, size, stride; } direct[NV2A_RAW_ATTRS];
     uint32_t    *idx;
     size_t       idx_cap;
 } s_pend;
 static int s_inst_on = -1, s_inst_alt;
 static uint32_t s_st_draws, s_st_calls, s_st_inst, s_st_creuse;
+
+#ifdef __ANDROID__
+enum { INSTANCE_REFLECTION = 1, INSTANCE_MAIN };
+static struct {
+    uint64_t draws, appended, indices;
+} s_scene_instances[INSTANCE_MAIN + 1];
+
+static int reflection_instance_face(const Nv2aRawBatch *b)
+{
+    if (!nv2a_vk_cube_maps || b->surface.clip_x || b->surface.clip_y)
+        return 0;
+    for (unsigned i = 0; i < VK_MAX_CUBE; i++) {
+        const VkCube *c = &s_cube[i];
+        if (!c->image || !c->sampled || s_frame - c->sampled_frame > 1 ||
+            !c->face || b->color_va < c->va ||
+            b->surface.width != c->w || b->surface.height != c->h)
+            continue;
+        uint32_t delta = b->color_va - c->va;
+        if (delta / c->face < 6 && delta % c->face == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static int main_instance_surface(const Nv2aRawBatch *b)
+{
+    /* Both alternating color buffers become recent flip sources. Limit this
+     * trial to depth-tested vertex-program draws, outside the native UI. */
+    if (b->xform != 2 || !b->zeta_va || !b->regs[0x30C / 4] || s_native_ui_phase)
+        return 0;
+    const VkSurf *s = s_rt && s_rt->va == b->color_va ? s_rt : surf_find(b->color_va);
+    return s && s->screen_seen && s_frame - s->screen_frame <= 4u
+        && !s_native_ui[s - s_surf].active;
+}
+
+static void scene_instance_report(unsigned scope, const char *tag, const char *name, int *mode)
+{
+    if (*mode) {
+        NFS_LOG_INFO("performance", "[%s] frame=%u mode=%d draws=%llu calls=%llu appended=%llu indices=%llu\n",
+            tag, s_frame, *mode, (unsigned long long)s_scene_instances[scope].draws,
+            (unsigned long long)(s_scene_instances[scope].draws - s_scene_instances[scope].appended),
+            (unsigned long long)s_scene_instances[scope].appended,
+            (unsigned long long)s_scene_instances[scope].indices);
+        memset(&s_scene_instances[scope], 0, sizeof s_scene_instances[scope]);
+    }
+    char property[PROP_VALUE_MAX] = {0};
+    __system_property_get(name, property);
+    /* Mode 2 counts the original draws for a live control. */
+    int next = !strcmp(property, "1") ? 1 : !strcmp(property, "2") ? 2 : 0;
+    if (next != *mode) {
+        *mode = next;
+        NFS_LOG_INFO("graphics", "[%s] next_mode=%d frame=%u\n", tag, next, s_frame);
+    }
+}
+
+static void scene_instance_flip(void)
+{
+    if (s_frame % 120)
+        return;
+    scene_instance_report(INSTANCE_REFLECTION, "VKREFLINST", "debug.nfsu.reflection_instancing",
+                          &s_reflection_instance_mode);
+    scene_instance_report(INSTANCE_MAIN, "VKMAININST", "debug.nfsu.main_instancing",
+                          &s_main_instance_mode);
+}
+#endif
+
+static void gpu_count_draw(uint32_t indices, uint32_t instances, int eligible, int selected)
+{
+    if (!s_f->gpu_queries) return;
+    s_f->gpu_draws++;
+    s_f->gpu_indices += (uint64_t)indices * instances;
+    if (s_f->gpu_active_pass < 0) return;
+    unsigned slot = (unsigned)s_f->gpu_active_pass;
+    s_f->gpu_targets[slot].draws++;
+    s_f->gpu_targets[slot].compact_eligible += eligible;
+    s_f->gpu_targets[slot].compact_selected += selected;
+    s_f->gpu_targets[slot].indices += (uint64_t)indices * instances;
+}
 
 static void pend_flush(void)
 {
@@ -3393,6 +4191,7 @@ static void pend_flush(void)
     s_pend.on = 0;
     if (s_pend.cb_gen != s_cb_gen)
         return;                                 /* cannot happen: flushes go first */
+    gpu_count_draw(s_pend.n, s_pend.count, s_pend.compact_eligible, s_pend.compact_selected);
     vkCmdDrawIndexed(s_cb, s_pend.n, s_pend.count, 0, 0, 0);
     s_st_calls++;
 }
@@ -3401,7 +4200,8 @@ static int pend_matches(const Nv2aRawBatch *b)
 {
     uint32_t a;
     if (b->xform != 2 || b->prim != s_pend.prim || b->vertex_count != s_pend.vertex_count
-     || b->index_count != s_pend.index_count || b->attr_present != s_pend.attr_present
+     || b->index_count != s_pend.index_count || b->index_base != s_pend.index_base
+     || b->attr_present != s_pend.attr_present
      || b->attr_direct != s_pend.attr_direct || b->vp_prog_gen != s_pend.vp_prog_gen
      || b->attr_const_gen != s_pend.attr_const_gen || b->vtx_epoch != s_pend.vtx_epoch
      || b->color_va != s_pend.color_va || b->zeta_va != s_pend.zeta_va
@@ -3419,10 +4219,10 @@ static int pend_matches(const Nv2aRawBatch *b)
 }
 
 /* Can b be held as the first instance of a run? */
-static int pend_eligible(const Nv2aRawBatch *b)
+static int pend_eligible(const Nv2aRawBatch *b, int enabled)
 {
     uint32_t a;
-    if (!s_inst_on || b->xform != 2 || (b->attr_present & ~b->attr_direct))
+    if (!enabled || b->xform != 2 || (b->attr_present & ~b->attr_direct))
         return 0;
     for (a = 0; a < NV2A_RAW_ATTRS; a++)
         if ((b->attr_direct & (1u << a))
@@ -3431,10 +4231,13 @@ static int pend_eligible(const Nv2aRawBatch *b)
     return 1;
 }
 
-static void pend_hold(const Nv2aRawBatch *b, uint32_t n, VkDeviceSize cat, uint32_t max)
+static void pend_hold(const Nv2aRawBatch *b, uint32_t n, VkDeviceSize cat, uint32_t max,
+                      int compact_eligible, int compact_selected, unsigned scene_scope)
 {
     uint32_t a;
     s_pend.on = 1;
+    s_pend.compact_eligible = compact_eligible;
+    s_pend.compact_selected = compact_selected;
     s_pend.n = n;
     s_pend.count = 1;
     s_pend.max = max;
@@ -3443,6 +4246,7 @@ static void pend_hold(const Nv2aRawBatch *b, uint32_t n, VkDeviceSize cat, uint3
     s_pend.prim = b->prim;
     s_pend.vertex_count = b->vertex_count;
     s_pend.index_count = b->index_count;
+    s_pend.index_base = b->index_base;
     s_pend.attr_present = b->attr_present;
     s_pend.attr_direct = b->attr_direct;
     s_pend.vp_prog_gen = b->vp_prog_gen;
@@ -3453,6 +4257,17 @@ static void pend_hold(const Nv2aRawBatch *b, uint32_t n, VkDeviceSize cat, uint3
     s_pend.aa_sx = b->aa_sx;
     s_pend.aa_sy = b->aa_sy;
     s_pend.surface = b->surface;
+#ifdef __ANDROID__
+    s_pend.scene_scope = scene_scope;
+    if (scene_scope) {
+        s_pend.scene_ring_gen = s_ring_gen;
+        s_pend.scene_fp_mode = uniform_fp_mode();
+        memcpy(s_pend.scene_composite, b->composite, sizeof b->composite);
+        memcpy(s_pend.scene_vp_offset, b->vp_offset, sizeof b->vp_offset);
+    }
+#else
+    (void)scene_scope;
+#endif
     memcpy(s_pend.tex_va, b->tex_va, sizeof s_pend.tex_va);
     memcpy(s_pend.pal_va, b->pal_va, sizeof s_pend.pal_va);
     for (a = 0; a < NV2A_RAW_ATTRS; a++) {
@@ -3468,6 +4283,7 @@ static void pend_hold(const Nv2aRawBatch *b, uint32_t n, VkDeviceSize cat, uint3
         if (!s_pend.idx) {
             s_pend.idx_cap = 0;
             s_pend.on = 0;
+            gpu_count_draw(n, 1, compact_eligible, compact_selected);
             vkCmdDrawIndexed(s_cb, n, 1, 0, 0, 0);
             s_st_calls++;
             return;
@@ -3477,7 +4293,7 @@ static void pend_hold(const Nv2aRawBatch *b, uint32_t n, VkDeviceSize cat, uint3
 }
 
 /* One more instance of the held draw, when b is one; 0: draw it normally. */
-static int pend_append(const Nv2aRawBatch *b, int changed)
+static int pend_append(const Nv2aRawBatch *b, int changed, unsigned scene_scope)
 {
     VkDeviceSize at;
     void *map;
@@ -3486,6 +4302,18 @@ static int pend_append(const Nv2aRawBatch *b, int changed)
         return 0;
     if (changed || s_pend.count >= s_pend.max || s_pend.cb_gen != s_cb_gen || !pend_matches(b))
         return 0;
+#ifdef __ANDROID__
+    if (s_pend.scene_scope != scene_scope)
+        return 0;
+    if (scene_scope && (!s_in_render || !s_rt || s_rt->va != b->color_va
+        || s_pend.scene_ring_gen != s_ring_gen
+        || s_pend.scene_fp_mode != uniform_fp_mode()
+        || memcmp(s_pend.scene_composite, b->composite, sizeof b->composite)
+        || memcmp(s_pend.scene_vp_offset, b->vp_offset, sizeof b->vp_offset)))
+        return 0;
+#else
+    (void)scene_scope;
+#endif
     at = (s_f->ring_off + s_ubo_align - 1) & ~(s_ubo_align - 1);
     if (at != s_pend.cat + (VkDeviceSize)s_pend.count * VK_CONST_SIZE
      || at + VK_CONST_SIZE > RING_BYTES)
@@ -3496,6 +4324,14 @@ static int pend_append(const Nv2aRawBatch *b, int changed)
     memcpy(map, b->vp_consts, VK_CONST_SIZE);
     s_pend.count++;
     s_st_inst++;
+#ifdef __ANDROID__
+    if (scene_scope) {
+        s_rt->gen++;
+        s_scene_instances[scene_scope].draws++;
+        s_scene_instances[scene_scope].appended++;
+        s_scene_instances[scene_scope].indices += s_pend.n;
+    }
+#endif
     return 1;
 }
 
@@ -3506,7 +4342,7 @@ static void vk_draw_raw_impl(const Nv2aRawBatch *b)
     VkProg *p;
     Nv2aPshKey pk;
     const uint32_t *r = b->regs;
-    const uint32_t *idx;
+    const uint32_t *idx = NULL;
     uint32_t n, i, cls;
     VkPrimitiveTopology topo;
     VkDescriptorImageInfo img[4];
@@ -3516,9 +4352,14 @@ static void vk_draw_raw_impl(const Nv2aRawBatch *b)
     VkDescriptorBufferInfo ub[3];
     VkWriteDescriptorSet wr[7];
     uint32_t inst_room = 0;
+    int compact_eligible = 0, compact_selected = 0;
     void *map;
     static VkPipeline cur_pipe;
     static uint32_t cur_pipe_gen;
+#ifdef __ANDROID__
+    VkIndexUpload index_upload;
+    int fuse_indices = index_fuse_enabled();
+#endif
 
     if (!ready())
         return;
@@ -3534,30 +4375,58 @@ static void vk_draw_raw_impl(const Nv2aRawBatch *b)
                 s_inst_on ? "on" : "off", s_ubo_range, (unsigned)s_ubo_align);
     }
     s_st_draws++;
+    unsigned scene_scope = 0;
+    int instance = s_inst_on;
+#ifdef __ANDROID__
+    unsigned measured_scope = 0;
+    int mode = 0;
+    if (!instance) {
+        if (s_reflection_instance_mode && reflection_instance_face(b)) {
+            measured_scope = INSTANCE_REFLECTION;
+            mode = s_reflection_instance_mode;
+        } else if (s_main_instance_mode && main_instance_surface(b)) {
+            measured_scope = INSTANCE_MAIN;
+            mode = s_main_instance_mode;
+        }
+    }
+    if (mode == 1 && s_ubo_range >= 2 * VK_CONST_SIZE && VK_CONST_SIZE % s_ubo_align == 0) {
+        scene_scope = measured_scope;
+        instance = 1;
+    }
+#endif
     /* The register shadow is used only to validate an instanced append.
      * With instancing disabled no consumer needs it. Dirty bits accumulate;
      * the next enabled draw refreshes the shadow before it can hold a run.
      * This also preserves the every-other-frame diagnostic mode. */
-    if (s_inst_on) {
+    if (instance) {
         int changed = regs_changed(r);
-        if (pend_append(b, changed))
+        if (pend_append(b, changed, scene_scope))
             return;
     }
     pend_flush();
-    if (!prim_indices(b, &idx, &n, &topo, &cls) || !n)
-        return;
+#ifdef __ANDROID__
+    if (fuse_indices) {
+        if (!index_upload_plan(b, &index_upload) || !index_upload.count) return;
+        n = index_upload.count;
+        topo = index_upload.topology;
+        cls = index_upload.primitive_class;
+    } else
+#endif
+    {
+        if (!prim_indices(b, &idx, &n, &topo, &cls) || !n) return;
+    }
     VT("draw: prim %u idx %u verts %u attrs %04X direct %04X xform %u surf %08X zeta %08X\n", b->prim, n,
        b->vertex_count, b->attr_present, b->attr_direct, b->xform, b->surface.color_va, b->zeta_va);
-    s = target(&b->surface, b->zeta_va, &d);
+    s = target(&b->surface, b->zeta_va, &d, native_ui_color_only(r), 0);
     if (!s)
         return;
     s_drew_any = 1;
     psh_key(r, &pk);
     {
         uint32_t made = s_prog_made;
-        uint64_t t0 = hz_now();
+        uint64_t t0 = s_hitch_timing ? hz_now() : 0;
         p = prog_get(b, &pk);
-        if (s_prog_made != made) {
+        if (t0 && s_prog_made != made) {
             s_hz_progs += s_prog_made - made;
             s_hz_prog_ns += hz_now() - t0;
         }
@@ -3565,10 +4434,25 @@ static void vk_draw_raw_impl(const Nv2aRawBatch *b)
     if (!p)
         return;
     s_hz_draws++;
+    if (s_native_ui[s - s_surf].active) s_native_ui_draws++;
+
+    /* Assemble known reflections at the face -> scene boundary, before the
+     * scene begins. First use and partial/late updates retain the lazy path. */
+    cube_prepare_transition(s);
 
     /* Textures first: uploads end the rendering pass. */
     for (i = 0; i < 4; i++)
         bind_stage(r, (int)i, tscale[i], &img[i], &sampled[i]);
+#ifdef __ANDROID__
+    /* Keep draws that sample rendered surfaces or cube maps on the original
+     * path. Those bindings can inspect surface generations and end a pass. */
+    if (scene_scope)
+        for (i = 0; i < 4; i++)
+            if (sampled[i] || ((r[0x1E70 / 4] >> (5 * i)) & 0x1F) == 3) {
+                instance = 0;
+                break;
+            }
+#endif
     for (i = 0; i < 4; i++)
         if (sampled[i] && sampled[i]->dirty && sampled[i] != s) {
             end_rendering();                 /* next begin_rendering barriers */
@@ -3598,7 +4482,13 @@ static void vk_draw_raw_impl(const Nv2aRawBatch *b)
 
     /* Submit before this draw uploads/binds vertices. Android's vertex
      * bindings would otherwise be lost if begin_rendering switched buffers. */
-    if (kick_due(s_in_render && s_rt == s && s_rt_depth == d))
+#ifdef __ANDROID__
+    int omit_unused_depth = unused_depth_enabled();
+    VkDepthBuf *kick_depth = draw_depth_attachment(s, d, r, omit_unused_depth);
+#else
+    VkDepthBuf *kick_depth = d;
+#endif
+    if (kick_due(s_in_render && s_rt == s && s_rt_depth == kick_depth))
         kick_submit();
     s_kick_draws++;
 
@@ -3622,16 +4512,32 @@ static void vk_draw_raw_impl(const Nv2aRawBatch *b)
         }
     }
 #ifdef __ANDROID__
+    /* Ring overflow or an early submit may have ended the old pass. Select
+     * again against the actual pass that will receive this draw. PipeKey and
+     * begin_rendering must agree about the presence of depth/stencil. */
+    d = draw_depth_attachment(s, d, r, omit_unused_depth);
+    key.depth = d != NULL;
     if (!upload_vertices(b)) return;
     static const uint32_t offsets[11] = {0x308,0x39C,0x3A0,0x30C,0x35C,0x354,0x32C,0x370,0x374,0x378,0x364};
     key.topo = topo;
+    {
+        VkShaderSpecialization mode = android_shader_specialization();
+        compact_eligible = nv2a_gl_psh_compact_eligible(&p->pkey);
+        key.compact = mode.compact && compact_eligible;
+        key.zero_source = mode.zero_source && zero_source_safe(r[0x304/4], r[0x344/4],
+            r[0x348/4], r[0x350/4], r[0x300/4], r[0x33C/4], p->pkey.shader_program);
+        /* Preserve the existing uniform test unless this draw unconditionally
+         * passes. CLIP_PLANE discards remain independent of this constant. */
+        key.alpha_test = !mode.alpha || (r[0x300 / 4] && r[0x33C / 4] != 0x207);
+    }
     for (i = 0; i < 11; i++) key.state[i] = r[offsets[i] / 4];
     for (i = 0; i < 16; i++) {
-        key.strides[i] = android_bindings[i].stride;
-        key.formats[i] = android_attributes[i].format;
+        key.strides[i] = android_vertex_strides[i];
+        key.formats[i] = android_vertex_formats[i];
     }
     pipe = pipe_get(&key);
     if (!pipe) return;
+    compact_selected = key.compact && p->fs_compact != VK_NULL_HANDLE;
 #endif
     begin_rendering(s, d);
     s->dirty = 1;
@@ -3644,57 +4550,16 @@ static void vk_draw_raw_impl(const Nv2aRawBatch *b)
     apply_dynamic(r, d != NULL, topo);
     set_surface_scissor(r, s);
 
-    /* Uniforms. */
-    {
-        VsBlock *vb;
-        FsBlock *fb;
-        VkDeviceSize vat = ring_alloc(sizeof(VsBlock), s_ubo_align, &map);
-        vb = (VsBlock *)map;
-        if (!vb) return;
-        vb->surf[0] = 2.0f / (float)s->w;
-        vb->surf[1] = 2.0f / (float)s->h;
-        vb->surf[2] = 1.0f / (float)zmax_of(r);
-        vb->surf[3] = 0.5f - 0.5f * (float)s->w / (float)s->pw; /* see nv2a_snap */
-        vb->snap_y = 0.5f - 0.5f * (float)s->h / (float)s->ph;
-        memcpy(vb->m, b->composite, sizeof vb->m);
-        memcpy(vb->vpoff, b->vp_offset, sizeof vb->vpoff);
-        vb->aa[0] = b->aa_sx > 0 ? b->aa_sx : 1.0f;
-        vb->aa[1] = b->aa_sy > 0 ? b->aa_sy : 1.0f;
-        vb->xform = b->xform == 1 ? 1 : 0;
-        ub[0].buffer = s_f->ring;
-        ub[0].offset = vat;
-        ub[0].range = sizeof(VsBlock);
-
-        {
-            VkDeviceSize fat = ring_alloc(sizeof(FsBlock), s_ubo_align, &map);
-            fb = (FsBlock *)map;
-            if (!fb) return;
-            memset(fb, 0, sizeof *fb);
-            for (i = 0; i < 4; i++) {
-                fb->tscale[i][0] = tscale[i][0];
-                fb->tscale[i][1] = tscale[i][1];
-            }
-            for (i = 0; i < 8; i++) {
-                argb_vec4(r[0xA60 / 4 + i], fb->c0[i]);
-                argb_vec4(r[0xA80 / 4 + i], fb->c1[i]);
-            }
-            argb_vec4(r[0x1E20 / 4], fb->fc0);
-            argb_vec4(r[0x1E24 / 4], fb->fc1);
-            {
-                uint32_t fc = r[0x2A8 / 4];
-                fb->fog[0] = byte_f(fc, 0); fb->fog[1] = byte_f(fc, 8);
-                fb->fog[2] = byte_f(fc, 16); fb->fog[3] = byte_f(fc, 24);
-            }
-            fb->afunc = r[0x300 / 4] ? (int32_t)r[0x33C / 4] : 0x207;
-            fb->aref = (float)(r[0x340 / 4] & 0xFF);
-            ub[1].buffer = s_f->ring;
-            ub[1].offset = fat;
-            ub[1].range = sizeof(FsBlock);
-        }
-    }
+    /* Ordinary std140 blocks, with immutable ring-range reuse on Android. */
+    if (!uniform_upload(b, s, r, tscale, ub)) return;
 #ifndef __ANDROID__
     if (!upload_vertices(b))
         return;
+#endif
+#ifdef __ANDROID__
+    if (fuse_indices) {
+        if (!upload_fused_indices(b, &index_upload)) return;
+    } else
 #endif
     {
         VkDeviceSize iat;
@@ -3713,6 +4578,21 @@ static void vk_draw_raw_impl(const Nv2aRawBatch *b)
             vkCmdBindIndexBuffer(s_cb, s_f->ring, iat, VK_INDEX_TYPE_UINT32);
         }
     }
+#ifdef __ANDROID__
+    if (index_stats_enabled()) {
+        if (b->vertex_count <= 65536) s_index_stats.uploads16++;
+        else s_index_stats.uploads32++;
+        s_index_stats.source_indices += b->index_count;
+        s_index_stats.written_indices += n;
+        s_index_stats.upload_bytes += (uint64_t)n * (b->vertex_count <= 65536 ? 2 : 4);
+        if (fuse_indices) {
+            if (b->index_base) s_index_stats.nonzero_base_indices += b->index_count;
+            if (b->prim == 3 || b->prim == 8)
+                s_index_stats.expansion_bytes_avoided += (uint64_t)n * 4;
+        }
+    }
+#endif
+    int eligible = pend_eligible(b, instance);
     {
         /* Constants last: repeats append theirs right behind (pend_append).
          * A draw that cannot start an instanced run, with the constants of
@@ -3724,7 +4604,6 @@ static void vk_draw_raw_impl(const Nv2aRawBatch *b)
         static VkDeviceSize last_at;
         static uint32_t last_gen, last_ring_gen;
         VkDeviceSize cat, range;
-        int eligible = pend_eligible(b);
         if (reuse_on < 0) {
             const char *e = getenv("RECOMP_VK_CONST_REUSE");
             reuse_on = !(e && *e == '0');
@@ -3766,11 +4645,21 @@ static void vk_draw_raw_impl(const Nv2aRawBatch *b)
     p_push_desc(s_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s_layout, 0, 7, wr);
 
     VT("  vkCmdDrawIndexed %u\n", n);
+#ifdef __ANDROID__
+    if (measured_scope) {
+        s_scene_instances[measured_scope].draws++;
+        s_scene_instances[measured_scope].indices += n;
+    }
+#endif
     /* The constants were the ring's last allocation, so a repeat's set
      * lands right behind them (pend_append). */
-    if (pend_eligible(b) && inst_room > 1) {
-        pend_hold(b, n, ub[2].offset, inst_room);
+    if (eligible && inst_room > 1) {
+        pend_hold(b, n, ub[2].offset, inst_room, compact_eligible, compact_selected, scene_scope);
     } else {
+#ifdef __ANDROID__
+        if (s_draw_audit) draw_audit_record(b, s, pipe, img, ub, n);
+#endif
+        gpu_count_draw(n, 1, compact_eligible, compact_selected);
         vkCmdDrawIndexed(s_cb, n, 1, 0, 0, 0);
         s_st_calls++;
     }
@@ -3797,7 +4686,7 @@ static void vk_clear(const Nv2aSurface *sf, const Nv2aRenderState *rs,
     if (!ready())
         return;
     pend_flush();
-    s = target(sf, rs ? rs->zeta_va : 0, &d);
+    s = target(sf, rs ? rs->zeta_va : 0, &d, 0, flags);
     if (!s)
         return;
     memset(&rect, 0, sizeof rect);
@@ -3844,10 +4733,20 @@ static void vk_clear(const Nv2aSurface *sf, const Nv2aRenderState *rs,
     }
     if (!nca)
         return;
+    if (lazy_clears_enabled() && defer_full_clear(s, d, &rect, nca, ca)) {
+        s->dirty = 1;
+        s->gen++;
+        return;
+    }
     VT("clear %08X %ux%u flags %X rect %d,%d %ux%u depth %p\n", s->va, s->pw, s->ph, flags,
        rect.rect.offset.x, rect.rect.offset.y, rect.rect.extent.width, rect.rect.extent.height, (void *)d);
     begin_rendering(s, d);
+#ifdef __ANDROID__
+    if (s_draw_audit) s_draw_audit_span++;
+#endif
     vkCmdClearAttachments(s_cb, nca, ca, 1, &rect);
+    if (s_f->gpu_queries && s_f->gpu_active_pass >= 0)
+        s_f->gpu_targets[s_f->gpu_active_pass].clears++;
     VT("  cleared\n");
     s->dirty = 1;
     s->gen++;
@@ -3885,6 +4784,7 @@ static void dump_surface(VkSurf *s, const char *path)
     VkBufferImageCopy rg;
     void *ptr;
 
+    color_ready(s);
     bci.size = (VkDeviceSize)s->pw * s->ph * 4;
     bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (vkCreateBuffer(s_dev, &bci, NULL, &buf) != VK_SUCCESS)
@@ -3938,16 +4838,20 @@ static const char s_pp_vs[] =
 static const char s_pp_fs[] =
     "#version 450\n"
     "layout(set = 0, binding = 0) uniform sampler2D src;\n"
-    "layout(push_constant) uniform P { vec4 rect; vec4 rcp; } pc;\n"
+    "layout(push_constant) uniform P { vec4 rect; vec4 rcp; vec2 extent; } pc;\n"
     "layout(location = 0) out vec4 o;\n"
+    PRESENT_LOGICAL_COORD_GLSL
     "float L(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n"
     "float Lat(vec2 uv) { return L(textureLod(src, uv, 0.0).rgb); }\n"
     "#define LO(x, y) L(textureLodOffset(src, uv, 0.0, ivec2(x, y)).rgb)\n"
     "const float Q[8] = float[](1.0, 1.0, 1.0, 1.5, 2.0, 2.0, 4.0, 8.0);\n"
     "void main() {\n"
-    "    vec2 uv = (gl_FragCoord.xy - pc.rect.xy) / pc.rect.zw;\n"
+    "    int flags = int(pc.rcp.w);\n"
+    "    vec2 pos = logical_coord(gl_FragCoord.xy, pc.extent, flags & 3);\n"
+    "    vec2 uv = (pos - pc.rect.xy) / pc.rect.zw;\n"
     "    vec2 r = pc.rcp.xy;\n"
     "    vec4 cM = textureLod(src, uv, 0.0);\n"
+    "    if ((flags & 4) != 0) { o = vec4(cM.rgb, 1.0); return; }\n"
     "    float lM = L(cM.rgb), lD = LO(0, 1), lU = LO(0, -1), lL = LO(-1, 0), lR = LO(1, 0);\n"
     "    float mx = max(lM, max(max(lD, lU), max(lL, lR)));\n"
     "    float mn = min(lM, min(min(lD, lU), min(lL, lR)));\n"
@@ -4080,10 +4984,12 @@ static const char s_rcas_fs[] =
     "layout(set = 0, binding = 0) uniform sampler2D src;\n"
     "layout(push_constant) uniform P { vec4 rect; vec4 con; } pc;\n"
     "layout(location = 0) out vec4 o;\n"
+    PRESENT_LOGICAL_COORD_GLSL
     "float L(vec3 c) { return c.b * 0.5 + (c.r * 0.5 + c.g); }\n"
     "void main() {\n"
     "    ivec2 hi = ivec2(pc.rect.zw) - 1;\n"
-    "    ivec2 p = ivec2(gl_FragCoord.xy - pc.rect.xy);\n"
+    "    vec2 pos = logical_coord(gl_FragCoord.xy, pc.con.zw, int(pc.con.y));\n"
+    "    ivec2 p = ivec2(floor(pos - pc.rect.xy));\n"
     "    vec3 b = texelFetch(src, clamp(p + ivec2(0, -1), ivec2(0), hi), 0).rgb;\n"
     "    vec3 d = texelFetch(src, clamp(p + ivec2(-1, 0), ivec2(0), hi), 0).rgb;\n"
     "    vec3 e = texelFetch(src, clamp(p, ivec2(0), hi), 0).rgb;\n"
@@ -4161,10 +5067,12 @@ static VkPipeline pp_pipe_kind(VkFormat fmt, int kind)
         VkDescriptorSetLayoutBinding b = { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
                                            VK_SHADER_STAGE_FRAGMENT_BIT, NULL };
         VkDescriptorSetLayoutCreateInfo lci = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-        VkPushConstantRange pr = { VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32 };
+        VkPushConstantRange pr = { VK_SHADER_STAGE_FRAGMENT_BIT, 0, 40 };
         VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
         VkSamplerCreateInfo sci = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
-        #ifndef __ANDROID__
+#ifdef __ANDROID__
+        lci.flags = android_descriptor_layout_flags();
+#else
         lci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
 #endif
         lci.bindingCount = 1;
@@ -4207,7 +5115,7 @@ static VkPipeline pp_pipe_kind(VkFormat fmt, int kind)
         rci.colorAttachmentCount = 1;
         rci.pColorAttachmentFormats = &fmt;
 #ifdef __ANDROID__
-        ci.renderPass = android_render_pass(fmt, 0, 1);
+        ci.renderPass = android_render_pass(fmt, 0, 1, 1);
 #else
         ci.pNext = &rci;
 #endif
@@ -4251,20 +5159,23 @@ static VkPipeline pp_pipe(VkFormat fmt) { return pp_pipe_kind(fmt, 0); }
  * rendering; 0 = not recorded (use the blit). */
 static int present_fxaa(VkSurf *s, VkImage dst, VkImageView dview, VkFormat fmt, VkExtent2D ext,
                         int dx, int dy, int dw, int dh, VkImageLayout final,
-                        VkPipelineStageFlags final_stage)
+                        VkPipelineStageFlags final_stage, VkExtent2D logical, uint32_t rotation, int antialias)
 {
     VkPipeline pipe = pp_pipe(fmt);
     VkImageMemoryBarrier b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
     VkRenderingAttachmentInfo ca = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
     VkRenderingInfo ri = { VK_STRUCTURE_TYPE_RENDERING_INFO };
-    VkViewport vp = { (float)dx, (float)dy, (float)dw, (float)dh, 0.0f, 1.0f };
     VkRect2D sc = { { dx, dy }, { (uint32_t)dw, (uint32_t)dh } };
+    sc = present_physical_rect(logical, sc, rotation);
+    VkViewport vp = { (float)sc.offset.x, (float)sc.offset.y,
+        (float)sc.extent.width, (float)sc.extent.height, 0.0f, 1.0f };
     VkDescriptorImageInfo ii;
     VkWriteDescriptorSet wr = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-    float pc[8];
+    float pc[10];
 
     if (!pipe || !dview)
         return 0;
+    color_ready(s);
     end_rendering();
     b.srcAccessMask = 0;
     b.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
@@ -4286,6 +5197,7 @@ static int present_fxaa(VkSurf *s, VkImage dst, VkImageView dview, VkFormat fmt,
     ri.layerCount = 1;
     ri.colorAttachmentCount = 1;
     ri.pColorAttachments = &ca;
+    if (s_f->gpu_queries) s_f->gpu_passes++;
     p_begin_rendering(s_cb, &ri);
     vkCmdBindPipeline(s_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     vkCmdSetViewport(s_cb, 0, 1, &vp);
@@ -4300,7 +5212,8 @@ static int present_fxaa(VkSurf *s, VkImage dst, VkImageView dview, VkFormat fmt,
     p_push_desc(s_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s_pp_layout, 0, 1, &wr);
     pc[0] = (float)dx; pc[1] = (float)dy; pc[2] = (float)dw; pc[3] = (float)dh;
     pc[4] = 1.0f / (float)s->pw; pc[5] = 1.0f / (float)s->ph;
-    pc[6] = s_fxaa_subpix; pc[7] = 0.0f;
+    pc[6] = s_fxaa_subpix; pc[7] = (float)(rotation | (antialias ? 0u : 4u));
+    pc[8] = (float)logical.width; pc[9] = (float)logical.height;
     vkCmdPushConstants(s_cb, s_pp_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, pc);
     vkCmdDraw(s_cb, 3, 1, 0, 0);
     p_end_rendering(s_cb);
@@ -4373,8 +5286,9 @@ static void layout_barrier(VkImage img, VkImageLayout from, VkImageLayout to,
  * dst's rectangle), dst left in layout `final`. 0 = not recorded. */
 static int present_fsr(VkSurf *s, VkImage dst, VkImageView dview, VkFormat fmt, VkExtent2D ext,
                        int dx, int dy, int dw, int dh, VkImageLayout final,
-                       VkPipelineStageFlags final_stage)
+                       VkPipelineStageFlags final_stage, VkExtent2D logical, uint32_t rotation)
 {
+    VkRect2D out = { { dx, dy }, { (uint32_t)dw, (uint32_t)dh } };
     VkPipeline easu = pp_pipe_kind(fmt, 1), rcas = easu ? pp_pipe_kind(fmt, 2) : VK_NULL_HANDLE;
     VkExtent2D iext = { (uint32_t)dw, (uint32_t)dh };
     float pc[8];
@@ -4417,8 +5331,13 @@ static int present_fsr(VkSurf *s, VkImage dst, VkImageView dview, VkFormat fmt, 
                    0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
     pc[0] = (float)dx; pc[1] = (float)dy; pc[2] = (float)dw; pc[3] = (float)dh;
-    pc[4] = exp2f(-fsr_sharpness()); pc[5] = 0.0f; pc[6] = 0.0f; pc[7] = 0.0f;
-    pp_draw(rcas, s_fsr_view, dview, ext, dx, dy, dw, dh, pc);
+    pc[4] = exp2f(-fsr_sharpness()); pc[5] = (float)rotation;
+    pc[6] = (float)logical.width; pc[7] = (float)logical.height;
+    /* Pre-rotated swapchain: draw the physical rectangle, the shader maps
+     * each pixel back to the logical picture. */
+    out = present_physical_rect(logical, out, rotation);
+    pp_draw(rcas, s_fsr_view, dview, ext, out.offset.x, out.offset.y,
+            (int)out.extent.width, (int)out.extent.height, pc);
     layout_barrier(dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, final,
                    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                    final == VK_IMAGE_LAYOUT_GENERAL ? VK_ACCESS_MEMORY_READ_BIT : 0,
@@ -4449,7 +5368,7 @@ static void dump_fxaa(VkSurf *s, const char *path)
         VkExtent2D ext = { t.pw, t.ph };
         if (present_fxaa(s, t.image, t.view, VK_FORMAT_B8G8R8A8_UNORM, ext, 0, 0,
                          (int)t.pw, (int)t.ph, VK_IMAGE_LAYOUT_GENERAL,
-                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT))
+                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, ext, 0, 1))
             dump_surface(&t, path);
     }
 }
@@ -4468,6 +5387,7 @@ static void vk_flip_impl(void)
     if (!ready())
         return;
     pend_flush();
+    s_native_ui_phase = 0; /* also recover from a skipped closing marker */
     s_frame++;
     nv2a_vk_frames_presented = s_frame;
 #ifdef __ANDROID__
@@ -4475,9 +5395,74 @@ static void vk_flip_impl(void)
         extern void android_perf_hint_frame(void);   /* src/android_perf_hint.c */
         android_perf_hint_frame();
     }
+    scene_instance_flip();
+    draw_audit_flip(s_frame, s_inst_on || s_reflection_instance_mode == 1 || s_main_instance_mode == 1);
 #endif
     if (s_frame % 300 == 0) {
         pool_report();
+#ifdef __ANDROID__
+        if (indexed_tiles_enabled()) {
+            NFS_LOG_INFO("performance", "[VKP8] frame=%u calls=%llu tiled=%llu scalar=%llu invalid=%llu tiled_pixels=%llu scalar_pixels=%llu (since report)\n",
+                s_frame, (unsigned long long)s_indexed_stats.calls,
+                (unsigned long long)s_indexed_stats.tiled,
+                (unsigned long long)s_indexed_stats.scalar,
+                (unsigned long long)s_indexed_stats.invalid,
+                (unsigned long long)s_indexed_stats.tiled_pixels,
+                (unsigned long long)s_indexed_stats.scalar_pixels);
+            memset(&s_indexed_stats, 0, sizeof s_indexed_stats);
+        }
+        if (uniform_cache_mode()) {
+            NFS_LOG_INFO("performance", "[VKUBO] frame=%u vs_requests=%llu vs_hits=%llu fs_requests=%llu fs_hits=%llu vs_skipped=%llu fs_skipped=%llu uploaded_bytes=%llu reused_bytes=%llu (since report)\n",
+                s_frame, (unsigned long long)s_uniform_stats.vs_requests,
+                (unsigned long long)s_uniform_stats.vs_hits,
+                (unsigned long long)s_uniform_stats.fs_requests,
+                (unsigned long long)s_uniform_stats.fs_hits,
+                (unsigned long long)s_uniform_stats.vs_skipped,
+                (unsigned long long)s_uniform_stats.fs_skipped,
+                (unsigned long long)s_uniform_stats.uploaded_bytes,
+                (unsigned long long)s_uniform_stats.reused_bytes);
+            memset(&s_uniform_stats, 0, sizeof s_uniform_stats);
+        }
+        if (s_texture_snapshot_mode == 1) {
+            NFS_LOG_INFO("performance", "[VKTEXS] frame=%u checks=%llu hits=%llu captures=%llu allocations=%llu oom=%llu skipped=%llu live=%u live_bytes=%zu (since report)\n",
+                s_frame, (unsigned long long)s_texture_snapshot_stats.checks,
+                (unsigned long long)s_texture_snapshot_stats.hits,
+                (unsigned long long)s_texture_snapshot_stats.captures,
+                (unsigned long long)s_texture_snapshot_stats.allocations,
+                (unsigned long long)s_texture_snapshot_stats.oom,
+                (unsigned long long)s_texture_snapshot_stats.skipped,
+                s_texture_snapshot_live, (size_t)s_texture_snapshot_live * sizeof(VkTextureHashSnapshot));
+            memset(&s_texture_snapshot_stats, 0, sizeof s_texture_snapshot_stats);
+        }
+        if (index_stats_enabled()) {
+            NFS_LOG_INFO("graphics", "[VKIDX] frame=%u fused=%d uploads16=%llu uploads32=%llu source_indices=%llu written_indices=%llu upload_bytes=%llu nonzero_base_indices=%llu expansion_bytes_avoided=%llu (since report)\n",
+                s_frame, index_fuse_enabled(), (unsigned long long)s_index_stats.uploads16,
+                (unsigned long long)s_index_stats.uploads32, (unsigned long long)s_index_stats.source_indices,
+                (unsigned long long)s_index_stats.written_indices, (unsigned long long)s_index_stats.upload_bytes,
+                (unsigned long long)s_index_stats.nonzero_base_indices,
+                (unsigned long long)s_index_stats.expansion_bytes_avoided);
+            memset(&s_index_stats, 0, sizeof s_index_stats);
+        }
+        if (vertex_cache_mode()) {
+            NFS_LOG_INFO("graphics", "[VKVTX] frame=%u mode=%d draws=%llu eligible=%llu hits=%llu copied_bytes=%llu reusable_bytes=%llu reused_bytes=%llu binds=%llu skipped_binds=%llu (since report)\n",
+                s_frame, vertex_cache_mode(),
+                (unsigned long long)s_vertex_stats.draws, (unsigned long long)s_vertex_stats.eligible,
+                (unsigned long long)s_vertex_stats.hits, (unsigned long long)s_vertex_stats.copied_bytes,
+                (unsigned long long)s_vertex_stats.reusable_bytes, (unsigned long long)s_vertex_stats.reused_bytes,
+                (unsigned long long)s_vertex_stats.binds, (unsigned long long)s_vertex_stats.skipped_binds);
+            memset(&s_vertex_stats, 0, sizeof s_vertex_stats);
+        }
+#endif
+        if (native_ui_enabled())
+            NFS_LOG_INFO("graphics", "[VKUI] frame=%u switches=%llu restores=%llu preserve_copies=%llu ui_draws=%llu markers=%llu/%llu\n",
+                s_frame, (unsigned long long)s_native_ui_switches,
+                (unsigned long long)s_native_ui_restores, (unsigned long long)s_native_ui_preserves,
+                (unsigned long long)s_native_ui_draws,
+                (unsigned long long)s_native_ui_begins, (unsigned long long)s_native_ui_ends);
+        if (cube_early_enabled())
+            NFS_LOG_INFO("graphics", "[VKCUBE] frame=%u early=%u lazy=%u early_used=%u same_frame_fallback=%u\n",
+                s_frame, s_cube_early_builds, s_cube_lazy_builds,
+                s_cube_early_hits, s_cube_early_fallbacks);
         NFS_LOG_DEBUG("graphics", "[vkkick] threshold %d, %u early submits (frame %u)\n",
                 s_kick_n, s_st_kicks, s_frame);
     }
@@ -4509,6 +5494,7 @@ static void vk_flip_impl(void)
         static uint64_t last_ns, window_ns;
         static int lines;
         uint64_t now = hz_now();
+        nfsu_perf_frame(s_frame, now);
         if (last_ns) {
             uint64_t dt = now - last_ns;
             if (now - window_ns > 10000000000ull) { window_ns = now; lines = 0; }
@@ -4572,6 +5558,33 @@ static void vk_flip_impl(void)
     end_rendering();
     s_rt = NULL;
     s_rt_depth = NULL;
+#ifdef __ANDROID__
+    if (s && s_drew_any) mark_screen_target(s);
+    /* One completed guest command sequence per nonzero request token.
+     * This frame's logging is excluded from benchmarks. */
+    {
+        static char traced_request[PROP_VALUE_MAX];
+        if (s_frame % 300 == 0) {
+            char property[PROP_VALUE_MAX] = {0};
+            __system_property_get("debug.nfsu.trace_target", property);
+            if (*property && strcmp(property, "0") && strcmp(property, traced_request)) {
+                snprintf(traced_request, sizeof traced_request, "%s", property);
+                NFS_LOG_INFO("graphics", "[PASSSEQ] request=%s frame=%u passes=%u timestamps=%d\n",
+                    property, s_frame, s_f->gpu_pass_count, s_f->gpu_queries != VK_NULL_HANDLE);
+                for (uint32_t i = 0; i < s_f->gpu_pass_count; i++)
+                    NFS_LOG_INFO("graphics", "[PASSSEQ] frame=%u pass=%u target=%08X size=%ux%u"
+                        " clears=%u draws=%llu indices=%llu end=%s depth=%u\n",
+                        s_frame, i, s_f->gpu_targets[i].target,
+                        s_f->gpu_targets[i].width, s_f->gpu_targets[i].height,
+                        s_f->gpu_targets[i].clears,
+                        (unsigned long long)s_f->gpu_targets[i].draws,
+                        (unsigned long long)s_f->gpu_targets[i].indices,
+                        s_f->gpu_targets[i].end_reason ? s_f->gpu_targets[i].end_reason : "unknown",
+                        s_f->gpu_targets[i].depth);
+            }
+        }
+    }
+#endif
     {
         int pct = nv2a_vk_scale_pct;
         double k = pct < 50 ? 0.0 : pct > 400 ? 4.0 : pct / 100.0;
@@ -4583,6 +5596,32 @@ static void vk_flip_impl(void)
             rescale_surfaces(k);
         }
     }
+#ifdef __ANDROID__
+    /* One-shot developer snapshot. Readback deliberately stalls; never use
+     * this frame/window as a performance sample. No guest state is changed. */
+    {
+        static int targets_dumped;
+        if (!targets_dumped && s_frame % 300 == 0) {
+            char property[PROP_VALUE_MAX] = {0};
+            __system_property_get("debug.nfsu.dump_targets", property);
+            if (strcmp(property, "1") == 0) {
+                targets_dumped = 1;
+                for (unsigned i = 0; i < VK_MAX_SURF; i++) {
+                    VkSurf *target = &s_surf[i];
+                    if (!target->image || s_frame - target->used > 1) continue;
+                    char path[160];
+                    snprintf(path, sizeof path, "logs/target-%08X-%ux%u.bmp",
+                        target->va, target->pw, target->ph);
+                    NFS_LOG_INFO("graphics", "[TARGETDUMP] %s guest=%ux%u aa=%ux%u\n",
+                        path, target->w, target->h, target->aa_sx, target->aa_sy);
+                    barrier_all();
+                    dump_surface(target, path);
+                }
+                NFS_LOG_INFO("graphics", "[TARGETDUMP] complete frame=%u\n", s_frame);
+            }
+        }
+    }
+#endif
     if (s && s_drew_any && dump_every && ((s_frame % (uint32_t)dump_every) == 0
                                           || (s_inst_alt && s_frame % (uint32_t)dump_every == 1))) {
         char path[320];
@@ -4594,8 +5633,11 @@ static void vk_flip_impl(void)
             dump_fxaa(s, path);
         }
     }
+    color_ready(s);
     barrier_all();
 
+    if (s_f->gpu_queries)
+        vkCmdWriteTimestamp(s_cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_f->gpu_queries, 1);
     VT("flip %u: surface %08X drew %d, acquiring\n", s_frame, s ? s->va : 0, s_drew_any);
 #ifdef __ANDROID__
     if (!s_headless) android_prepare_presentation();
@@ -4630,27 +5672,33 @@ static void vk_flip_impl(void)
             int dw = 0, dh = 0, dx = 0, dy = 0;
             have_image = 1;
             if (s && s_drew_any) {
-                /* The logical aspect (16:9 for a widescreen title),
-                 * letterboxed. Rows are top-first on both sides. */
-                float lw = (float)s->w / (float)s->aa_sx, lh = (float)s->h / (float)s->aa_sy;
-                float ww = (float)s_sc_extent.width, wh = (float)s_sc_extent.height, scale;
-                if (xbox_video_widescreen() && lw < lh * 1.5f)
-                    lw = lh * 16.0f / 9.0f;
-                scale = ww / lw < wh / lh ? ww / lw : wh / lh;
-                dw = (int)(lw * scale); dh = (int)(lh * scale);
-                dx = ((int)ww - dw) / 2; dy = ((int)wh - dh) / 2;
+                VkRect2D output = native_ui_output_rect(s);
+                dw = (int)output.extent.width; dh = (int)output.extent.height;
+                dx = output.offset.x; dy = output.offset.y;
             }
+            int antialias = fxaa_on();
             /* FSR only when it enlarges the picture; otherwise FXAA or the blit. */
             if (dw > 0 && dh > 0 && fsr_on() && (s->pw < (uint32_t)dw || s->ph < (uint32_t)dh)
                 && present_fsr(s, dst, s_sc_views[idx], s_sc_format, s_sc_extent, dx, dy, dw, dh,
                                VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                               VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT))
+                               VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_sc_logical_extent, s_sc_rotation))
                 goto presented;
-            if (dw > 0 && dh > 0 && fxaa_on()
+            if (dw > 0 && dh > 0 && (antialias || s_sc_rotation)
                 && present_fxaa(s, dst, s_sc_views[idx], s_sc_format, s_sc_extent, dx, dy, dw, dh,
                                 VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT))
+                                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_sc_logical_extent, s_sc_rotation, antialias))
                 goto presented;
+#ifdef __ANDROID__
+            if (s_sc_rotation && dw > 0 && dh > 0) {
+                /* A missing pipeline/view cannot safely use an unrotated
+                 * transfer blit into a rotated swapchain. Clear this frame
+                 * and rebuild with the legacy path on the next flip. */
+                NFS_LOG_ERROR("graphics", "[VKROT] final draw unavailable; restoring legacy presentation\n");
+                s_android_prerotate_failed = 1;
+                s_android_present = ANDROID_REBUILD_SWAPCHAIN;
+                dw = dh = 0;
+            }
+#endif
             b.srcAccessMask = 0;
             b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
             b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -4680,6 +5728,7 @@ static void vk_flip_impl(void)
                 bl.dstOffsets[1].x = dx + dw;
                 bl.dstOffsets[1].y = dy + dh;
                 bl.dstOffsets[1].z = 1;
+                if (s_f->gpu_queries) s_f->gpu_blits++;
                 vkCmdBlitImage(s_cb, s->image, VK_IMAGE_LAYOUT_GENERAL, dst,
                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
             }
@@ -4692,6 +5741,8 @@ static void vk_flip_impl(void)
         presented:;
         }
     }
+    if (s_f->gpu_queries)
+        vkCmdWriteTimestamp(s_cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_f->gpu_queries, 2);
     VT("flip %u: submit (image %d)\n", s_frame, have_image);
     vkEndCommandBuffer(s_cb);
     si.commandBufferCount = 1;
@@ -4729,6 +5780,18 @@ static void vk_flip_impl(void)
         pr = vkQueuePresentKHR(s_queue, &pi);
         nfsu_perf_end(NFSU_PERF_VK_PRESENT, perf_present);
 #ifdef __ANDROID__
+        if (pr == VK_SUBOPTIMAL_KHR && s_sc_rotation) {
+            static uint32_t checked;
+            if (s_frame - checked >= 30) {
+                VkSurfaceCapabilitiesKHR caps;
+                checked = s_frame;
+                if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(s_pd, s_surface, &caps) == VK_SUCCESS
+                    && (present_rotation(caps.currentTransform) != s_sc_rotation
+                        || caps.currentExtent.width != s_sc_logical_extent.width
+                        || caps.currentExtent.height != s_sc_logical_extent.height))
+                    s_android_present = ANDROID_REBUILD_SWAPCHAIN;
+            }
+        }
         if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_ERROR_SURFACE_LOST_KHR) {
             NFS_LOG_DEBUG("graphics", "  [VK] " "Android present requires presentation rebuild: %d\n", pr);
             s_android_present = pr == VK_ERROR_SURFACE_LOST_KHR
@@ -4775,16 +5838,20 @@ static void vk_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     (void)s; (void)b;                        /* draw_raw handles every batch */
 }
 
-static const Nv2aBackend s_backend = {
+static Nv2aBackend s_backend = {
     vk_clear,
     vk_draw,
     vk_flip,
     vk_draw_raw,
     NV2A_BACKEND_RAW_DIRECT,
+    native_ui_phase,
 };
 
 void nv2a_vk_install(void)
 {
+#ifdef __ANDROID__
+    if (index_fuse_enabled()) s_backend.flags |= NV2A_BACKEND_INDEX_BASE;
+#endif
     nv2a_backend_register(&s_backend);
     NFS_LOG_INFO("graphics", "[BOOT] NV2A Vulkan renderer registered\n");
 }

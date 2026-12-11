@@ -1,5 +1,6 @@
 #include "../xboxrecomp/include/nfsu_log.h"
 #include "input_mode.h"
+#include "widescreen.h"
 /**
  * Manual function overrides and ICALL diagnostics
  *
@@ -22,6 +23,7 @@
 
 #include <stdio.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <string.h>
 #include <stdlib.h>
@@ -32,6 +34,32 @@
  * XBOX_PTR/MEM32 accessors; the register names below are its macros. */
 #define RECOMP_GENERATED_CODE
 #include "recomp_funcs.h"
+
+/* Opt-in native bounds/frustum test; retain generated body as fallback. */
+extern void sub_00018C30_gen(void);
+extern int nfsu_culling_native(void);
+void sub_00018C30(void)
+{
+    if (!nfsu_culling_native()) sub_00018C30_gen();
+}
+
+/* Packed Xbox matrix multiply -> ARM64 NEON, preserving its guest ABI. */
+extern void sub_00169F4A_gen(void);
+extern int nfsu_matrix_native(void);
+void sub_00169F4A(void)
+{
+    RECOMP_PREEMPT();
+    if (!nfsu_matrix_native()) sub_00169F4A_gen();
+}
+
+/* Software movie decoder's table-based YUV -> 32-bit RGB row conversion. */
+extern void sub_0019D840_gen(void);
+extern int nfsu_movie_yuv_native(void);
+void sub_0019D840(void)
+{
+    RECOMP_PREEMPT();
+    if (!nfsu_movie_yuv_native()) sub_0019D840_gen();
+}
 
 #ifdef __ANDROID__
 #include <pthread.h>
@@ -322,6 +350,7 @@ void sub_001B3640(void) { crt_memmove(); }
 #define NFSU2_D3D_DEVICE_PTR 0x001DE9E8u
 extern void nv2a_pb_set_semaphore_target(uint32_t guest_va);
 extern void sub_001D0340_gen(void);
+extern void nfsu_d3d_fence_wait_init(void);
 
 void sub_001D0340(void)
 {
@@ -332,6 +361,7 @@ void sub_001D0340(void)
     if (exec < 0)
         exec = getenv("RECOMP_PB_EXEC") != NULL;
     if (exec) {
+        nfsu_d3d_fence_wait_init();
         static uint32_t registered;
         if (sem && sem != registered) {
             nv2a_pb_set_semaphore_target(sem);
@@ -629,38 +659,13 @@ void sub_000DCFA0(void)
     }
 }
 
-/* Hor+ 16:9. NFSU1 has no widescreen mode (its only XGetVideoFlags caller,
- * 0x16EA50, reads the PAL-60 bit), so with the TV reported 16:9 the
- * presenter stretched the 4:3 picture. The view projection (sub_00018E60,
- * thiscall: ecx = the view's matrix block, arg = the view) builds
- *   m00 = cot(fov/2), m11 = cot(fov * H/W / 2)
- * from the render target's size, then sub_00018E40 forms view*proj, and the
- * frustum planes are taken from that product. Scaling m00 by 3/4 just
- * before the product widens the picture to 16:9 at the same vertical FOV,
- * culling included. Only 4:3 targets (race 640x480, its 320x240 copy, the
- * front end): the 128x128 environment-map faces stay square.
- * RECOMP_HORPLUS=0 restores the stretched 4:3 picture. */
-extern int xbox_video_widescreen(void);
+/* Keep generated-body declarations here for the recompiler scanner.
+ * Widescreen policy and guest adapters are separate feature modules. */
 extern void sub_00018E60_gen(void);
 extern void sub_00018E40_gen(void);
-static uint32_t s_proj_view;
-static int s_ui_aspect_active;
-
-static int horplus_on(void)
-{
-    static int on = -1;
-    if (on < 0) {
-        const char *e = getenv("RECOMP_HORPLUS");
-        on = xbox_video_widescreen() && !(e && e[0] == '0');
-    }
-    return on;
-}
-
 void sub_00018E60(void)
 {
-    s_proj_view = MEM32(esp + 4);
-    sub_00018E60_gen();
-    s_proj_view = 0;
+    nfsu_widescreen_view(sub_00018E60_gen);
 }
 
 /* Game flow state: 3 in the front end, 4 loading, 6 racing (the game
@@ -723,84 +728,13 @@ void sub_000DB860(void)
 
 void sub_00018E40(void)
 {
-    uint32_t v = s_proj_view;
-    int fe;
-
-    /* The 2D pass rebuilds view 0 with Menu Size on both axes and an
-     * identity projection. Compensate the anamorphic 16:9 presentation
-     * before forming its product; the 3D camera uses the other path below. */
-    if (MEM32(esp) == 0x00016548u && horplus_on() &&
-        MEM32(NFSU1_GAMEFLOW_STATE) == 6) {
-        float m;
-        memcpy(&m, (void *)XBOX_PTR(ecx + 0x40), sizeof m);
-        m *= 0.75f;
-        memcpy((void *)XBOX_PTR(ecx + 0x40), &m, sizeof m);
-    }
-
-    if (!v || MEM32(esp) != 0x0001902Au) {
-        sub_00018E40_gen();
-        return;
-    }
-    fe = MEM32(NFSU1_GAMEFLOW_STATE) == 3;
-
-    if (horplus_on()) {
-        uint32_t rt = MEM32(v + 0x58);
-        uint32_t w = rt ? MEM32(rt + 0x1C) : 0, h = rt ? MEM32(rt + 0x20) : 0;
-        if (w && w * 3 == h * 4) {
-            /* The front end zooms instead (m11 x 4/3): its garage set
-             * ends just past the 4:3 frame -- the tunnel mouth on the
-             * right -- so it keeps the original width, minus top and
-             * bottom. */
-            uint32_t at = ecx + (fe ? 0x54 : 0x40);   /* m11 : m00 */
-            float m;
-            memcpy(&m, (void *)XBOX_PTR(at), 4);
-            m *= fe ? 4.0f / 3.0f : 0.75f;
-            memcpy((void *)XBOX_PTR(at), &m, 4);
-        }
-    }
-    /* Front-end garage camera (views 1 and 4 share it) turned left by
-     * RECOMP_FE_YAW degrees (default 5): rows 0 and 2 of the view matrix
-     * at ecx (row-major, column vectors, eye +z forward) rotated about
-     * the eye's y axis. sub_00018E60 copies the camera in afresh. */
-    if (fe && (MEM32(v + 4) == 1 || MEM32(v + 4) == 4)) {
-        static float yaw = -1000.0f;
-        if (yaw == -1000.0f) {
-            const char *e = getenv("RECOMP_FE_YAW");
-            yaw = (e ? (float)atof(e) : 5.0f) * 3.14159265f / 180.0f;
-        }
-        if (yaw != 0.0f) {
-            float m[16], c = cosf(yaw), s = sinf(yaw);
-            int j;
-            memcpy(m, (void *)XBOX_PTR(ecx), sizeof m);
-            for (j = 0; j < 4; j++) {
-                float r0 = m[j], r2 = m[8 + j];
-                m[j]     = c * r0 + s * r2;
-                m[8 + j] = -s * r0 + c * r2;
-            }
-            memcpy((void *)XBOX_PTR(ecx), m, sizeof m);
-        }
-    }
-    sub_00018E40_gen();
+    nfsu_widescreen_multiply(sub_00018E40_gen);
 }
 
-/* The minimap renderer owns a screen-space centre (+0x68) and half
- * extent (+0x70). Its draw builds the map and markers from that centre. */
 extern void sub_0014B510_gen(void);
-
 void sub_0014B510(void)
 {
-    uint32_t centre = ecx + 0x68;
-    uint32_t original = MEM32(centre);
-    float x;
-
-    memcpy(&x, &original, 4);
-    if (s_ui_aspect_active && MEM32(NFSU1_GAMEFLOW_STATE) == 6) {
-        if (x < 280.0f) x -= 640.0f / 6.0f;
-        else if (x > 360.0f) x += 640.0f / 6.0f;
-        memcpy((void *)XBOX_PTR(centre), &x, 4);
-    }
-    sub_0014B510_gen();
-    MEM32(centre) = original;
+    nfsu_widescreen_minimap(sub_0014B510_gen);
 }
 
 /* Associate cached draw geometry with its actual FEng object, including
@@ -817,30 +751,16 @@ void sub_000D9D00(void)
 #endif
 }
 
-/* FEng renders the rest of the HUD through a cached circular list of
- * quads. This path is shared by sprites and text (one quad per glyph).
- * Select one anchor from the complete object's bounds, then translate all
- * of its quads equally. Editing FEng layout descriptors would miss cached
- * geometry; selecting an anchor for each glyph would split long strings. */
 extern void sub_000F8B80_gen(void);
-static float s_feng_shift;
-static int s_feng_draw;
-static int s_feng_menu_draw;
-
-/* sub_00016460 draws FEng menus through sub_000DC090, then the racing
- * HUD through the callbacks at 0x265B8C. Game flow remains 6 for pause,
- * rewards and race results: it cannot distinguish those menus from HUD.
- * Undo the racing UI projection equally for every menu quad, including
- * glyphs, so menus retain their original stretched presentation. */
 extern void sub_000DC090_gen(void);
+extern void sub_000192C0_gen(void);
 
 #ifdef __ANDROID__
 void nfsu_controller_settings_refresh(void);
 #endif
 void sub_000DC090(void)
 {
-    int previous = s_feng_menu_draw;
-    s_feng_menu_draw = 1;
+    int previous = nfsu_widescreen_menu_begin();
 #ifdef __ANDROID__
     if (!previous) {
         nfsu_controller_settings_refresh();
@@ -851,76 +771,17 @@ void sub_000DC090(void)
 #ifdef __ANDROID__
     if (!previous) feng_touch_frame_end();
 #endif
-    s_feng_menu_draw = previous;
+    nfsu_widescreen_menu_end(previous);
 }
 
 void sub_000F8B80(void)
 {
-    uint32_t head = ecx + 0x18;
-    uint32_t node = MEM32(head);
-    float left = INFINITY, right = -INFINITY;
-    float previous_shift = s_feng_shift;
-    int previous_draw = s_feng_draw;
-    unsigned count = 0;
-
-#ifdef __ANDROID__
-    if (s_feng_menu_draw && feng_touch_draw_cache(ecx)) {
-        esp += 4; /* retain native hit geometry, omit obsolete Y glyph */
-        return;
-    }
-#endif
-    s_feng_shift = 0.0f;
-    s_feng_draw = s_ui_aspect_active;
-    if (s_feng_draw && !s_feng_menu_draw &&
-        MEM32(NFSU1_GAMEFLOW_STATE) == 6) {
-        while (node != head && node && count++ < 4096) {
-            /* List node +0x10 is the quad, its xyz vertices start +0x10. */
-            for (int i = 0; i < 4; i++) {
-                float x;
-                memcpy(&x, (void *)XBOX_PTR(node + 0x20 + i * 16), 4);
-                left = fminf(left, x); right = fmaxf(right, x);
-            }
-            node = MEM32(node);
-        }
-        if (node == head && count) {
-            float centre = (left + right) * 0.5f;
-            if (centre < 280.0f) s_feng_shift = -640.0f / 6.0f;
-            else if (centre > 360.0f) s_feng_shift = 640.0f / 6.0f;
-        }
-    }
-    sub_000F8B80_gen();
-    s_feng_shift = previous_shift;
-    s_feng_draw = previous_draw;
+    nfsu_widescreen_feng(sub_000F8B80_gen);
 }
-
-/* The racing pass has a 0.75 horizontal projection. Undo it for every
- * menu quad to preserve the original stretched 4:3 menu, including text.
- * Only racing HUD objects receive an edge shift. Restore cached geometry. */
-extern void sub_000192C0_gen(void);
 
 void sub_000192C0(void)
 {
-    uint32_t quad = MEM32(esp + 4);
-    float original_x[4];
-    float shift = s_feng_shift;
-    int i;
-    int stretch = s_feng_menu_draw;
-
-    if (!s_ui_aspect_active || (!stretch &&
-        (!s_feng_draw || shift == 0.0f))) {
-        sub_000192C0_gen();
-        return;
-    }
-    for (i = 0; i < 4; i++) {
-        float x;
-        memcpy(&x, (void *)XBOX_PTR(quad + 0x10 + i * 16), 4);
-        original_x[i] = x;
-        x = stretch ? 320.0f + (x - 320.0f) * (4.0f / 3.0f) : x + shift;
-        memcpy((void *)XBOX_PTR(quad + 0x10 + i * 16), &x, 4);
-    }
-    sub_000192C0_gen();
-    for (i = 0; i < 4; i++)
-        memcpy((void *)XBOX_PTR(quad + 0x10 + i * 16), &original_x[i], 4);
+    nfsu_widescreen_quad(sub_000192C0_gen);
 }
 
 /* ── Options -> Camera: car reflections and picture rows ──────
@@ -995,11 +856,14 @@ static const int s_scale_pct[] = { 100, 150, 200, 250 };
 static const int s_aniso_lvl[] = { 1, 2, 4, 8, 16 };
 
 static int s_blur = 1;                  /* native blur enabled by default */
+static uint32_t s_bloom_saved;
+static int s_bloom_overridden;
 #ifdef __ANDROID__
 static int s_fps60 = 1;                 /* experimental; Android defaults to 60 FPS */
 #else
 static int s_fps60;                     /* experimental; default 30 FPS */
 #endif
+static atomic_uint s_present_vblanks;  /* 0 until the race renderer starts */
 static int s_refl = 1;                  /* 0 off, 1 on */
 static int s_scale_idx = 1;             /* into s_scale_pct: 1.5x */
 static int s_scale_saved;               /* nfsu1x_options.txt had scale= */
@@ -1052,9 +916,22 @@ static const char *const s_sharp_texts[] = { "Soft", "Normal", "Strong" };
 #endif
 static const char *const s_fps_texts[] = { "30 FPS", "60 FPS" };
 
+/* The three D3D loads that encode normal flip timing call this helper.
+ * Temporary D3D modes, such as immediate and four-vblank flips, pass through. */
+uint32_t nfsu1_present_interval(uint32_t interval)
+{
+    unsigned vblanks = atomic_load_explicit(&s_present_vblanks, memory_order_relaxed);
+    uint32_t count = interval & 0x7FFFFFFFu;
+
+    if (vblanks && (count == 1 || count == 2))
+        return (interval & 0x80000000u) | vblanks;
+    return interval;
+}
+
 static void frame_rate_changed(void)
 {
-    /* Applied by the race render wrapper on the next frame. */
+    if (atomic_load_explicit(&s_present_vblanks, memory_order_relaxed))
+        atomic_store_explicit(&s_present_vblanks, s_fps60 ? 1u : 2u, memory_order_relaxed);
 #ifdef __ANDROID__
     android_perf_hint_set_fps(s_fps60 ? 60 : 30);
 #endif
@@ -1069,7 +946,7 @@ static const OptRow s_rows[] = {
     { "Square Pixels:", s_onoff, 2, &s_square, picture_changed },
 #endif
     { "Frame Rate:", s_fps_texts, 2, &s_fps60, frame_rate_changed },
-    { "Blur/Bloom:", s_onoff, 2, &s_blur, frame_rate_changed },
+    { "Blur/Bloom:", s_onoff, 2, &s_blur, NULL },
 #ifdef NFSU2_VULKAN
     { "FSR Sharpness:", s_sharp_texts, 3, &s_fsr_sharp_idx, picture_changed },
 #endif
@@ -1669,7 +1546,8 @@ static void opt_row_input(int i)
 
     if (msg == FE_PAD_LEFT || msg == FE_PAD_RIGHT) {
         *o->value = (*o->value + (msg == FE_PAD_RIGHT ? 1 : o->n - 1)) % o->n;
-        o->changed();
+        if (o->changed)
+            o->changed();
         options_save();
         options_log();
         opt_row_text(screen, i);
@@ -1709,6 +1587,23 @@ void sub_00016050(void)
     uint32_t blur_limit = MEM32(0x0021C0B4u);
     int n;
 
+    /* Frame Effects (15370 -> 28FF0) runs AFTER this world-render call.
+     * Its native bloom-enable flag is independent of the speed-blur cap.
+     * Keep the option in force across that later stage, restoring the
+     * captured native value when the user enables Blur/Bloom again. */
+    if (!s_blur) {
+        if (!s_bloom_overridden) {
+            s_bloom_saved = MEM32(0x0021C0A8u);
+            s_bloom_overridden = 1;
+            NFS_LOG_INFO("system", "[options] disabling native bloom (saved=%u)\n", s_bloom_saved);
+        }
+        MEM32(0x0021C0A8u) = 0;
+    } else if (s_bloom_overridden) {
+        MEM32(0x0021C0A8u) = s_bloom_saved;
+        s_bloom_overridden = 0;
+        NFS_LOG_INFO("system", "[options] restoring native bloom=%u\n", s_bloom_saved);
+    }
+
     /* 11100/11140/11150 set the native blur request. 286E0 smooths it
      * through 264FA4. 286E0 adds speed blur and clamps its intensity to
      * 21C0B4 before drawing. Zero the cap as well to disable both sources while
@@ -1719,18 +1614,9 @@ void sub_00016050(void)
         MEM32(0x0021C0B4u) = 0;
     }
 
-    /* NFSU1 XDK presentation interval (0x1DE94C): initialization in
-     * sub_000156F0 requests 0x80000002, and D3D uses the low bits as
-     * the vblank count per flip. Keep its immediate-when-late flag and
-     * change only the normal one/two-vblank intervals. Do not alter the
-     * 60 Hz kernel clock, simulation time, or special D3D intervals.
-     * Reapply at each race render so device resets cannot lose the option. */
-    {
-        uint32_t interval = MEM32(0x001DE94Cu);
-        uint32_t count = interval & 0x7FFFFFFFu;
-        if (count == 1 || count == 2)
-            MEM32(0x001DE94Cu) = (interval & 0x80000000u) | (s_fps60 ? 1u : 2u);
-    }
+    /* Start applying the saved cadence at the first race render. */
+    if (!atomic_load_explicit(&s_present_vblanks, memory_order_relaxed))
+        atomic_store_explicit(&s_present_vblanks, s_fps60 ? 1u : 2u, memory_order_relaxed);
 
     if (s_refl) {
         sub_00016050_gen();
@@ -1770,18 +1656,58 @@ extern void sub_00016460_gen(void);
 extern void sub_000C1860_gen(void);
 static uint32_t s_menu_size_user;       /* bits the slider last stored */
 
+#if defined(__ANDROID__) && defined(NFSU2_VULKAN)
+#include <sys/system_properties.h>
+#include "../xboxrecomp/src/kernel/nv2a_ui_marker.h"
+static int ui_native_marker_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        char property[PROP_VALUE_MAX] = {0};
+        const char *value = getenv("RECOMP_VK_UI_NATIVE");
+        if (!value && __system_property_get("debug.nfsu.ui_native", property) > 0) value = property;
+        enabled = value && !strcmp(value, "1");
+    }
+    return enabled;
+}
+/* Insert in the producer's own D3D buffer, before publication to the renderer.
+ * Never call the backend directly from this thread. If the native reserve
+ * margin is exhausted, skip the marker instead of changing guest ABI/state.
+ * D3D's existing writers reserve at device+4; require both words before it. */
+static int ui_native_marker_write(uint32_t param)
+{
+    uint32_t device = MEM32(0x001DE9E8u), at, limit;
+    if (!audio_pointer_ok(device, 8)) return 0;
+    at = MEM32(device); limit = MEM32(device + 4);
+    if (!audio_pointer_ok(at, 8) || at > UINT32_MAX - 8 || at + 8 > limit) return 0;
+    MEM32(at) = NV2A_UI_PACKET;
+    MEM32(at + 4) = param;
+    MEM32(device) = at + 8;
+    return 1;
+}
+static unsigned s_ui_marker_depth;
+#endif
+
 void sub_00016460(void)
 {
     uint32_t v = MEM32(NFSU1_MENU_SIZE);
-    int previous = s_ui_aspect_active;
     float f;
 
     memcpy(&f, &v, 4);
     if (v != s_menu_size_user && f > 0.919f && f < 0.921f)
         MEM32(NFSU1_MENU_SIZE) = 0x3F800000u;   /* 1.0f */
-    s_ui_aspect_active = horplus_on() && MEM32(NFSU1_GAMEFLOW_STATE) == 6;
-    sub_00016460_gen();
-    s_ui_aspect_active = previous;
+#if defined(__ANDROID__) && defined(NFSU2_VULKAN)
+    int marked = 0;
+    if (ui_native_marker_enabled() && s_ui_marker_depth++ == 0)
+        marked = ui_native_marker_write(NV2A_UI_BEGIN);
+#endif
+    nfsu_widescreen_ui(sub_00016460_gen);
+#if defined(__ANDROID__) && defined(NFSU2_VULKAN)
+    if (ui_native_marker_enabled()) {
+        if (marked) ui_native_marker_write(NV2A_UI_END);
+        s_ui_marker_depth--;
+    }
+#endif
 }
 
 void sub_000C1860(void)

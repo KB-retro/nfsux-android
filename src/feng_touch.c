@@ -12,7 +12,6 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
-#include <time.h>
 #define NFSU1_GAMEFLOW_STATE 0x00283434u
 extern int xbox_video_widescreen(void);
 /* The retail Xbox FEng retains its native mouse dispatcher (D8730), focus
@@ -87,6 +86,8 @@ extern void sub_000F8B80_gen(void);
  * the owner's identity so an object freed/replaced by FEng is not restored. */
 static struct { uint32_t address, original, replacement, owner, hash; } s_touch_edits[8192];
 static unsigned s_touch_edit_count;
+static uint32_t s_trade_footer_screen, s_trade_footer_objects[2], s_trade_footer_text;
+static uint32_t s_trade_footer_custom[2];
 static void touch_edit(uint32_t address, uint32_t value, uint32_t owner)
 {
     for (unsigned i = 0; i < s_touch_edit_count; i++) {
@@ -108,6 +109,14 @@ static void touch_edit(uint32_t address, uint32_t value, uint32_t owner)
 }
 static void touch_restore(void)
 {
+    for (unsigned i = 0; i < 2; i++) {
+        uint32_t object = s_trade_footer_objects[i];
+        if (touch_guest_range(object, 0x64) && MEM32(object + 0x10) == 0x5B9D88B9u &&
+            MEM32(object + 0x5C) == (i ? 0xA1D233EBu : 0x1A705339u))
+            MEM32(object + 0x1C) = (MEM32(object + 0x1C) & ~2u) | s_trade_footer_custom[i] | 0x02400000u;
+    }
+    s_trade_footer_screen = 0;
+    memset(s_trade_footer_objects, 0, sizeof(s_trade_footer_objects));
     while (s_touch_edit_count) {
         unsigned i = --s_touch_edit_count;
         uint32_t owner = s_touch_edits[i].owner;
@@ -187,6 +196,7 @@ int touch_object_bounds(uint32_t object, TouchBounds *out, unsigned depth)
 static int touch_back_label(uint32_t object)
 {
     if (!object || MEM32(object + 0x18) != 2) return 0;
+    if (object == s_trade_footer_objects[1]) return 1;
     uint32_t language = MEM32(object + 0x5C);
     if (language == 0x001335F0u) return 1; /* native/localized Back */
     if (MEM32(NFSU1_GAMEFLOW_STATE) == 6 && feng_touch_race_menu_active() &&
@@ -247,7 +257,11 @@ uint32_t touch_active_screen(void)
         uint32_t package = MEM32(reg - 4 + 0x18);
         uint32_t screen = MEM32(reg - 4 + 0x14);
         if (touch_guest_range(package, 0x20) && touch_guest_range(screen, 4) && (MEM32(package + 0x1C) & 1)) {
-            if (MEM32(screen) != 0x001FBBC8u) return screen;
+            uint32_t type = MEM32(screen);
+            /* The shared browser backdrop draws arrows for the foreground
+             * browser. Its own input handler (666F0) does nothing. */
+            if (type == 0x001FF82Cu) continue;
+            if (type != 0x001FBBC8u) return screen;
             /* Pause options leaves its selector visible behind the child. */
             uint32_t child_reg = MEM32(0x002BCB9Cu);
             for (unsigned c = 0; touch_guest_range(child_reg, 0x18) && child_reg != 0x002BCB9Cu && c < 64;
@@ -263,6 +277,92 @@ uint32_t touch_active_screen(void)
     return 0;
 }
 
+/* Screen +0C stores the FNG NAME, not the live package allocation.
+ * The registration record binds a controller to its current FEng package. */
+static uint32_t touch_screen_package(uint32_t screen)
+{
+    uint32_t reg = MEM32(0x002BCB9Cu);
+    for (unsigned n = 0; touch_guest_range(reg, 0x18) && reg != 0x002BCB9Cu && n < 64;
+         n++, reg = MEM32(reg)) {
+        if (MEM32(reg + 0x10) == screen) return MEM32(reg + 0x14);
+    }
+    return 0;
+}
+
+extern uint32_t xbox_ContiguousAlloc(uint32_t size, uint32_t alignment);
+extern void sub_000DC410(void);
+/* PerformanceStats contains native NEXT_TAG/BACK_TAG text objects, parked
+ * off-canvas by the Xbox layout. Reuse their font and cached hit geometry,
+ * placing a centred action pair below the last rendered performance row. */
+static void touch_trade_footer(uint32_t screen)
+{
+    int enabled = touch_guest_range(screen, 4) && MEM32(screen) == 0x00200208u &&
+        MEM32(0x002BE37Cu) && touch_menu_enabled();
+    if (s_trade_footer_screen && (!enabled || screen != s_trade_footer_screen)) touch_restore();
+    if (!enabled) return;
+    uint32_t package = touch_screen_package(screen);
+    if (!touch_guest_range(package, 0x48)) return;
+    uint32_t buttons[2] = {0};
+    uint32_t object = MEM32(package + 0x40), last = MEM32(package + 0x44);
+    for (unsigned i = 0; touch_guest_range(object, 0x68) && i < 4096;
+         i++, object = MEM32(object + 4)) {
+        if (MEM32(object + 0x18) == 2 && MEM32(object + 0x10) == 0x5B9D88B9u) {
+            uint32_t language = MEM32(object + 0x5C);
+            if (language == 0x1A705339u) buttons[0] = object;
+            if (language == 0xA1D233EBu) buttons[1] = object;
+        }
+        if (object == last) break;
+    }
+    if (!buttons[0] || !buttons[1]) return;
+    uint32_t row = touch_rendered_object(0x9B460C1Fu); /* native NOS row */
+    TouchBounds bounds;
+    if (!row || !touch_object_bounds(row, &bounds, 0)) return;
+    if (!s_trade_footer_text) {
+        s_trade_footer_text = xbox_ContiguousAlloc(64, 16);
+        if (!s_trade_footer_text) return;
+        const char *labels[2] = { "Choose Car", "Cancel" };
+        for (unsigned i = 0; i < 2; i++)
+            memcpy((void *)XBOX_PTR(s_trade_footer_text + i * 32), labels[i], strlen(labels[i]) + 1);
+    }
+    float positions[2] = { -80, 80 };
+    TouchBounds first, second;
+    if (s_trade_footer_objects[0] == buttons[0] && s_trade_footer_objects[1] == buttons[1] &&
+        touch_object_bounds(buttons[0], &first, 0) && touch_object_bounds(buttons[1], &second, 0)) {
+        float width = first.right - first.left, other_width = second.right - second.left;
+        positions[0] = -(width + other_width + 40) * .5f;
+        positions[1] = positions[0] + width + 40;
+    }
+    s_trade_footer_screen = screen;
+    for (unsigned i = 0; i < 2; i++) {
+        object = buttons[i];
+        uint32_t layout = MEM32(object + 0x2C);
+        if (!touch_guest_range(layout, 0x44)) continue;
+        if (s_trade_footer_objects[i] != object) {
+            s_trade_footer_objects[i] = object;
+            s_trade_footer_custom[i] = MEM32(object + 0x1C) & 2u;
+            /* DC410 copies through the native owned-string setter. Never
+             * replace +60 with our input buffer: package destruction frees it. */
+            uint32_t saved_eax = eax, saved_ecx = ecx, saved_edx = edx, saved_esp = esp;
+            PUSH32(esp, 0); PUSH32(esp, s_trade_footer_text + i * 32);
+            PUSH32(esp, object); PUSH32(esp, 0);
+            sub_000DC410();
+            eax = saved_eax; ecx = saved_ecx; edx = saved_edx; esp = saved_esp;
+        }
+        float x = positions[i];
+        float y = fminf(bounds.bottom + 48.0f, 440.0f) - 240.0f;
+        uint32_t x_bits, y_bits;
+        memcpy(&x_bits, &x, 4); memcpy(&y_bits, &y, 4);
+        int changed = MEM32(layout + 0x1C) != x_bits || MEM32(layout + 0x20) != y_bits ||
+            MEM32(layout + 0x38) != 0x3F800000u || MEM32(layout + 0x3C) != 0x3F800000u;
+        touch_edit(layout + 0x1C, x_bits, object);
+        touch_edit(layout + 0x20, y_bits, object);
+        touch_edit(layout + 0x38, 0x3F800000u, object);
+        touch_edit(layout + 0x3C, 0x3F800000u, object);
+        MEM32(object + 0x1C) = (MEM32(object + 0x1C) & ~0x04000000u) | 2u |
+            (changed ? 0x02400000u : 0);
+    }
+}
+
 uint32_t touch_rendered_named_hit(uint32_t hash)
 {
     float x = s_touch_x + 320.0f, y = s_touch_y + 240.0f;
@@ -272,6 +372,22 @@ uint32_t touch_rendered_named_hit(uint32_t hash)
         if (MEM32(object + 0x10) == hash &&
             x >= bounds->left && x < bounds->right &&
             y >= bounds->top && y < bounds->bottom) return object;
+    }
+    return 0;
+}
+
+uint32_t touch_trade_next_hit(void)
+{
+    /* The same menu bar serves TradeCareerCar and PerformanceStats.
+     * The text hash is shared with other captions, so check its language key. */
+    float x = s_touch_x + 320.0f, y = s_touch_y + 240.0f;
+    for (unsigned i = 0; i < s_touch_bounds_count; i++) {
+        const TouchBounds *bounds = &s_touch_bounds[i];
+        uint32_t object = bounds->object;
+        uint32_t hash = MEM32(object + 0x10);
+        if (hash != 0x1A705339u && (hash != 0x5B9D88B9u ||
+            MEM32(object + 0x18) != 2 || MEM32(object + 0x5C) != 0x1A705339u)) continue;
+        if (touch_bounds_contains(bounds, x, y)) return object;
     }
     return 0;
 }
@@ -403,11 +519,55 @@ static int touch_quick_race_options(uint32_t screen, TouchTarget *target)
  * The controller-layout screen uses one unnumbered data field instead. */
 static uint32_t s_difficulty_screen, s_difficulty_choice;
 
+static int touch_selection_bounds(uint32_t object, uint32_t package, TouchBounds *area);
+
+static void touch_paint_context(uint32_t screen, TouchTarget *target)
+{
+    target->palette_channel = MEM32(screen + 0xB20);
+    target->palette_part = MEM32(screen + 0xB14);
+    target->palette_material = MEM32(screen + 0xB24);
+}
+
+static int touch_paint_context_live(const TouchTarget *target)
+{
+    uint32_t screen = target->screen;
+    return touch_guest_range(screen, 0xB28) &&
+        MEM32(screen + 0xB20) == target->palette_channel &&
+        MEM32(screen + 0xB14) == target->palette_part &&
+        MEM32(screen + 0xB24) == target->palette_material;
+}
+
 static int touch_screen_control(uint32_t screen, uint32_t objects, uint32_t count,
                                 TouchTarget *target)
 {
     if (screen != touch_active_screen()) return 0;
     uint32_t type = MEM32(screen);
+    if (type == 0x00200208u && MEM32(0x002BE37Cu)) {
+        /* EF300 advances from the current car's stats to the candidate's
+         * stats, then opens the trade confirmation. */
+        uint32_t object = touch_trade_next_hit();
+        if (object) {
+            target->target = object;
+            target->message = 0x406415E3u;
+            return 1;
+        }
+    }
+    if (type == 0x001FBD4Cu) {
+        /* B7020 needs the actual Yes or No object to identify the choice. */
+        float x = s_touch_x + 320.0f, y = s_touch_y + 240.0f;
+        for (unsigned i = 0; i < count; i++) {
+            uint32_t object = MEM32(objects + i * 4);
+            if (!object) continue;
+            uint32_t hash = MEM32(object + 0x10);
+            TouchBounds bounds;
+            if ((hash != 0xB8A7C6CCu && hash != 0xB8A7C6CDu) ||
+                !touch_selection_bounds(object, target->package, &bounds) ||
+                !touch_bounds_contains(&bounds, x, y)) continue;
+            target->target = object;
+            target->message = 0x0C407210u;
+            return 1;
+        }
+    }
     if (type == 0x001FE45Cu || type == 0x00200A68u) {
         /* Color Vinyl and decal Black/White footers invoke native X.
          * F5600 toggles the decal color and refreshes its label/preview. */
@@ -438,6 +598,32 @@ static int touch_screen_control(uint32_t screen, uint32_t objects, uint32_t coun
         }
     }
     if (type == 0x001FDD74u) {
+        touch_paint_context(screen, target);
+        /* ColorPicker's material arrows and adjacent trigger glyphs send
+         * Pad_Button2/3. Left/Right would move the palette cursor instead.
+         * C8A10 owns material wrapping, palette rebuilds and availability. */
+        static const char *const names[2][2] = {
+            { "PrevMaterialArrow", "ColorCategoryLeftButton" },
+            { "NextMaterialArrow", "ColorCategoryRightButton" }
+        };
+        for (unsigned side = 0; side < 2; side++) {
+            uint32_t hit = 0;
+            TouchBounds area = {0};
+            for (unsigned i = 0; i < 2; i++) {
+                uint32_t object = touch_rendered_object(touch_name_hash(names[side][i]));
+                TouchBounds bounds;
+                if (!object || (MEM32(object + 0x1C) & 0x04000000u) ||
+                    !touch_object_bounds(object, &bounds, 0)) continue;
+                if (!hit) { area = bounds; hit = object; }
+                else touch_bounds_include(&area, &bounds);
+            }
+            float x = s_touch_x + 320.0f, y = s_touch_y + 240.0f;
+            if (!hit || x < area.left - 8 || x >= area.right + 8 ||
+                y < area.top - 8 || y >= area.bottom + 8) continue;
+            target->target = hit;
+            target->message = side ? 0xC519BFC2u : 0xC519BFC1u;
+            return 1;
+        }
         /* Reuse the paint palette's native Select for each vinyl channel,
          * then its purchase/confirmation dialog. No touch-specific commit. */
         for (unsigned i = 0; i < s_touch_bounds_count; i++) {
@@ -637,26 +823,20 @@ static int touch_screen_control(uint32_t screen, uint32_t objects, uint32_t coun
  * registered ahead of it takes ownership and disables camera touch. */
 uint32_t touch_preview_screen(void)
 {
-    uint32_t reg = MEM32(0x002BCB9Cu);
-    for (unsigned n = 0; touch_guest_range(reg, 0x18) && reg != 0x002BCB9Cu && n < 64; n++, reg = MEM32(reg)) {
-        uint32_t package = MEM32(reg - 4 + 0x18);
-        uint32_t screen = MEM32(reg - 4 + 0x14);
-        if (!touch_guest_range(package, 0x20) || !touch_guest_range(screen, 0x4C) || !(MEM32(package + 0x1C) & 1)) continue;
-        uint32_t vtable = MEM32(screen);
-        uint32_t handler = touch_guest_range(vtable, 8) ? MEM32(vtable + 4) : 0;
-        if (vtable == 0x001FDD74u || vtable == 0x001FB8F4u ||
-            vtable == 0x001FC1ACu || vtable == 0x001FBFCCu ||
-            vtable == 0x001FBDB0u ||
-            vtable == 0x001FC26Cu || vtable == 0x001FC278u ||
-            vtable == 0x001FC2BCu || vtable == 0x001FE45Cu ||
-            vtable == 0x001FE630u || vtable == 0x001FE790u ||
-            vtable == 0x001FE7BCu)
-            return screen; /* ColorPicker, QuickRaceCarSelect, MainMenuCarCustomize,
-                            * ChooseCareerCarScreen, UndergroundTradeCarScreen */
-        return handler >= 0x000EB000u && handler < 0x000F7000u &&
-            MEM32(screen + 0x48) == 0x001FF870u ? screen : 0;
-    }
-    return 0;
+    uint32_t screen = touch_active_screen();
+    if (!touch_guest_range(screen, 0x4C)) return 0;
+    uint32_t vtable = MEM32(screen);
+    if (vtable == 0x001FDD74u || vtable == 0x001FB8F4u ||
+        vtable == 0x001FC1ACu || vtable == 0x001FBFCCu ||
+        vtable == 0x001FBDB0u ||
+        vtable == 0x001FC26Cu || vtable == 0x001FC278u ||
+        vtable == 0x001FC2BCu || vtable == 0x001FE45Cu ||
+        vtable == 0x001FE630u || vtable == 0x001FE790u ||
+        vtable == 0x001FE7BCu)
+        return screen;
+    uint32_t handler = touch_guest_range(vtable, 8) ? MEM32(vtable + 4) : 0;
+    return handler >= 0x000EB000u && handler < 0x000F7000u &&
+        MEM32(screen + 0x48) == 0x001FF870u ? screen : 0;
 }
 static RECOMP_TLS TouchOrbit s_touch_orbit;
 
@@ -727,13 +907,12 @@ void feng_touch_hit(void)
 /* All paint categories use ColorPicker; B14 remains owned by the native
  * controller, including availability, price and confirmation dialogs. */
 static uint32_t s_paint_screen, s_paint_entry, s_paint_color;
-static uint32_t s_paint_channel, s_paint_part;
-static uint64_t s_paint_tap_ms;
+static uint32_t s_paint_channel, s_paint_part, s_paint_material;
 
 static void touch_paint_reset(void)
 {
     s_paint_screen = s_paint_entry = s_paint_color = 0;
-    s_paint_channel = s_paint_part = 0;
+    s_paint_channel = s_paint_part = s_paint_material = 0;
 }
 
 static int touch_paint_capture(uint32_t screen, TouchTarget *target, float x, float y)
@@ -750,8 +929,7 @@ static int touch_paint_capture(uint32_t screen, TouchTarget *target, float x, fl
         target->target = object;
         target->message = 1; /* palette selection, no purchase/accept */
         target->palette_entry = entry;
-        target->palette_channel = MEM32(screen + 0xB20);
-        target->palette_part = MEM32(screen + 0xB14);
+        touch_paint_context(screen, target);
         touch_target_begin(target, screen, s_touch_x, s_touch_y);
         return 1;
     }
@@ -764,20 +942,19 @@ static void touch_paint_select(const TouchTarget *target)
     uint32_t row = MEM32(entry + 0x24), column = MEM32(entry + 0x28);
     if (row >= 6 || column >= 10 || !MEM32(entry + 0x10) ||
         MEM32(entry + 0xC) != target->target ||
-        MEM32(screen + 0xB20) != target->palette_channel ||
-        MEM32(screen + 0xB14) != target->palette_part) { touch_paint_reset(); return; }
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    uint64_t ms = (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+        !touch_paint_context_live(target)) { touch_paint_reset(); return; }
     uint32_t color = MEM32(entry + 0x10);
+    /* Let the player inspect the preview before tapping it again to buy.
+     * Native Select retains the game's lock, price and confirmation checks. */
     int accept = s_paint_screen == screen && s_paint_entry == entry &&
         s_paint_color == color && s_paint_channel == target->palette_channel &&
-        s_paint_part == target->palette_part && ms - s_paint_tap_ms <= 350 &&
+        s_paint_part == target->palette_part &&
+        s_paint_material == target->palette_material &&
         MEM32(screen + 0xB08) == row && MEM32(screen + 0xB0C) == column;
     s_paint_screen = screen; s_paint_entry = entry; s_paint_color = color;
-    s_paint_tap_ms = ms;
     s_paint_channel = target->palette_channel;
     s_paint_part = target->palette_part;
+    s_paint_material = target->palette_material;
     MEM32(screen + 0xB08) = row;
     MEM32(screen + 0xB0C) = column;
     PUSH32(esp, 0); ecx = screen; sub_000C74C0();
@@ -811,6 +988,11 @@ static void touch_execute_action(TouchTarget *target, uint32_t message,
         touch_paint_select(target);
     } else if (target->screen) {
         int valid = 1;
+        if (MEM32(target->screen) == 0x001FDD74u && target->screen_control &&
+            !touch_paint_context_live(target)) {
+            touch_paint_reset();
+            valid = 0;
+        }
         if (target->magazine_slot && message == 0x406415E3u)
             valid = touch_magazine_select(target);
         if (valid && (target->list_entry || target->carousel_sync || target->vinyl_layer) &&
@@ -878,6 +1060,13 @@ static void touch_dispatch_snapshot(void)
     uint32_t feng = ecx, package = MEM32(esp + 4);
     uint32_t objects = MEM32(package + 0x84), count = MEM32(package + 0x88);
     int active = s_touch_poll && (MEM32(package + 0x1C) & 1);
+    uint32_t type = s_touch_snapshot->screen_type;
+    if (active && (type == 0x001FBDB0u || type == 0x001FBD4Cu ||
+        (type == 0x00200208u && MEM32(0x002BE37Cu))) &&
+        package != touch_screen_package(s_touch_snapshot->screen)) {
+        esp += 8;
+        return; /* The foreground trade screen receives input for shared arrows. */
+    }
     int interactive = active && objects && count && count <= 4096;
     unsigned slot;
     for (slot = 0; slot < s_touch_target_count; slot++)
@@ -1282,6 +1471,7 @@ void feng_touch_frame_begin(void)
     if (screen != s_qr_screen || focus != s_qr_focus || MEM32(screen) != 0x001FB64Cu)
         s_qr_arrow_count = 0;
     s_qr_screen = screen; s_qr_focus = focus;
+    touch_trade_footer(screen);
     s_touch_bounds_count = 0;
 }
 
@@ -1329,9 +1519,9 @@ int feng_touch_draw_cache(uint32_t cache)
             memcpy(&x, (void *)XBOX_PTR(entry + 0x20 + i * 16), 4);
             memcpy(&y, (void *)XBOX_PTR(entry + 0x24 + i * 16), 4);
             touch_bounds_add(s_touch_draw_object, x, y);
-            /* Cached quad RGBA array starts at quad+80 (entry+90), as
-             * consumed by 192C0/192A0. Keep Back fully opaque and white. */
-            if (touch_back_label(s_touch_draw_object))
+            /* Keep the sensor actions fully opaque above modal dimming. */
+            if (touch_back_label(s_touch_draw_object) ||
+                s_touch_draw_object == s_trade_footer_objects[0])
                 touch_edit(entry + 0x90 + i * 4, 0xFFFFFFFFu, s_touch_draw_object);
         }
         entry = MEM32(entry);
@@ -1349,7 +1539,8 @@ int feng_touch_draw_cache(uint32_t cache)
             }
         }
     }
-    if (touch_menu_enabled() && touch_back_label(s_touch_draw_object)) {
+    if (touch_menu_enabled() && (touch_back_label(s_touch_draw_object) ||
+            s_touch_draw_object == s_trade_footer_objects[0])) {
         if (s_back_cache_count < 16) s_back_caches[s_back_cache_count++] = cache;
         return 1; /* draw above modal dimming panels at the end of FEng */
     }
