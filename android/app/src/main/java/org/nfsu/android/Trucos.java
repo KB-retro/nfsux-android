@@ -26,7 +26,7 @@ final class Trucos {
     private static String todasLasPistas() {
         StringBuilder b = new StringBuilder();
         for (int i = 0; i < 4; i++) {
-            if (b.length() > 0) b.append(",_,_,_,");
+            if (b.length() > 0) b.append(",_,");
             b.append(CODIGOS[i][2]);
         }
         return b.toString();
@@ -54,8 +54,9 @@ final class Trucos {
                             return;
                         }
                         Toast.makeText(a, n > 0
-                                ? Estilo.t(a, "Introduciendo el truco… no toques nada unos segundos.",
-                                        "Entering the cheat… don't touch anything for a few seconds.")
+                                ? Estilo.t(a, "Introduciendo el truco… unos " + Math.max(1, Math.round(n * 0.21f)) + " s sin controles (Ⓑ lo cancela).",
+                                        "Entering the cheat… controls paused for about " + Math.max(1, Math.round(n * 0.21f))
+                                        + " s (Ⓑ cancels).")
                                 : Estilo.t(a, "No se pudo introducir el truco.", "Could not enter the cheat."),
                                 Toast.LENGTH_LONG).show();
                     }

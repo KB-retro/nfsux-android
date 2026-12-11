@@ -147,8 +147,8 @@ static SDL_GameController *controller_locked(DWORD port)
  * input is held back so a stray touch cannot break it. Guarded by the
  * joystick lock like the rest of the routing. */
 #define CHEAT_MAX 96
-#define CHEAT_DOWN_MS 150
-#define CHEAT_STEP_MS 360
+#define CHEAT_DOWN_MS 100
+#define CHEAT_STEP_MS 210
 static struct { uint16_t digital; int8_t analog; } cheat_steps[CHEAT_MAX];
 static int cheat_count;
 static Uint32 cheat_start;
@@ -198,6 +198,10 @@ int android_input_cheat(const char *sequence, int delay_ms)
 static void apply_cheat(XBOX_GAMEPAD *gamepad)
 {
     if (!cheat_count) return;
+    if (gamepad->bAnalogButtons[XBOX_BUTTON_B]) {          /* the player's B cancels the sequence */
+        cheat_count = 0;
+        return;
+    }
     Sint32 t = (Sint32)(SDL_GetTicks() - cheat_start);
     memset(gamepad, 0, sizeof(*gamepad));
     if (t < 0) return;
